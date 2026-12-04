@@ -581,10 +581,13 @@ bool TBRAnalyzer::TraverseBinaryOperator(BinaryOperator* BinOp) {
     resetMode();
 
     TraverseStmt(R);
+  } else {
+    // A comparison, logical or bitwise operation has no derivative, but the
+    // reverse sweep evaluates it again where it is a factor, so its operands
+    // are read as the factor is.
+    TraverseStmt(L);
+    TraverseStmt(R);
   }
-  // else {
-  // FIXME: add logic/bitwise/comparison operators
-  // }
   return false;
 }
 
