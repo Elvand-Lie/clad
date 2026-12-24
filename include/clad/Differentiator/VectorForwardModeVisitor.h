@@ -12,6 +12,7 @@
 namespace clad {
 /// A visitor for processing the function code in vector forward mode.
 /// Used to compute derivatives by clad::vector_forward_differentiate.
+/// \ingroup visitors
 class VectorForwardModeVisitor : public BaseForwardModeVisitor {
 protected:
   /// Tracks where the next independent variable starts in the flat vector of
@@ -77,30 +78,25 @@ public:
   llvm::SmallVector<clang::ParmVarDecl*, 8>
   BuildVectorModeParams(DiffParams& diffParams, clang::Expr*& indVarCountExpr);
 
-  /// Get an expression used to initialize the one-hot vector for the
-  /// given index and size. A one-hot vector is a vector with all elements
-  /// set to 0 except for one element which is set to 1.
-  ///
-  /// For example: for index = 2 and size = 4, the returned expression
-  /// is: {0, 0, 1, 0}
-  clang::Expr* getOneHotInitExpr(size_t index, size_t size,
-                                 clang::QualType type);
-
-  /// Get an expression used to initialize a zero vector of the given size.
-  ///
-  /// For example: for size = 4, the returned expression is: {0, 0, 0, 0}
-  clang::Expr* getZeroInitListExpr(size_t size, clang::QualType type);
-
   StmtDiff VisitFloatingLiteral(const clang::FloatingLiteral* FL) override;
   StmtDiff VisitIntegerLiteral(const clang::IntegerLiteral* IL) override;
   StmtDiff
   VisitArraySubscriptExpr(const clang::ArraySubscriptExpr* ASE) override;
   StmtDiff VisitReturnStmt(const clang::ReturnStmt* RS) override;
+  void matchBranchTangents(StmtDiff& TrueDiff, StmtDiff& FalseDiff,
+                           clang::QualType T) override;
+  clang::Expr* castTangent(clang::Expr* Dx,
+                           const clang::CastExpr* Cast) override;
+  /// \p Dx as the vector of tangents it initializes: a constant zero, which
+  /// would size the vector rather than fill it, becomes a vector of zeros of
+  /// \p T; anything else is left as it is.
+  clang::Expr* asTangentVector(clang::Expr* Dx, clang::QualType T);
+  /// \p Value, after evaluating \p E for what it changes.
+  clang::Expr* keepEffects(clang::Expr* E, clang::Expr* Value);
   // Decl is not Stmt, so it cannot be visited directly.
   DeclDiff<clang::VarDecl>
   DifferentiateVarDecl(const clang::VarDecl* VD) override;
 
-  std::string GetPushForwardFunctionSuffix() override;
   DiffMode GetPushForwardMode() override;
 };
 } // end namespace clad

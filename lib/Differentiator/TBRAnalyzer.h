@@ -8,6 +8,8 @@
 #include "clang/Analysis/CFG.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h" // IWYU pragma: keep -- function_ref on LLVM<14
 
 #include "AnalysisBase.h"
 #include "clad/Differentiator/CladUtils.h"
@@ -28,6 +30,7 @@ namespace clad {
 /// this set must be kept minimal to get efficient adjoint codes.
 ///
 /// This class implements this to-be-recorded analysis.
+/// \ingroup analyses
 class TBRAnalyzer : public clang::RecursiveASTVisitor<TBRAnalyzer>,
                     public AnalysisBase {
   /// Used to find DeclRefExpr's that will be used in the backwards pass.
@@ -40,6 +43,9 @@ class TBRAnalyzer : public clang::RecursiveASTVisitor<TBRAnalyzer>,
   /// is the result of analysis.
   std::set<const clang::Stmt*>& m_TBRLocs;
   ParamInfo* m_ModifiedParams;
+  /// The request being analysed, set for the duration of Analyze. A call
+  /// clad cannot look inside is reported on it.
+  const DiffRequest* m_Request = nullptr;
   ParamInfo* m_UsedParams;
 
   /// Stores modes in a stack (used to retrieve the old mode after entering
@@ -49,15 +55,38 @@ class TBRAnalyzer : public clang::RecursiveASTVisitor<TBRAnalyzer>,
   /// Stores the number of performed passes for a given CFG block index.
   std::vector<short> m_BlockPassCounter;
 
+  /// Whether the function calls itself, found by the last pass.
+  bool m_CallsItself = false;
+
+  /// Variables declared in a checkpointed body, with the innermost such loop.
+  llvm::DenseMap<const clang::VarDecl*, const clang::Stmt*>
+      m_CheckpointedLocals;
+
   //// Setters
   /// Marks S if it is required to store.
   /// E could be DeclRefExpr, ArraySubscriptExpr, MemberExpr, or DeclStmt.
   void markLocation(const clang::Stmt* S);
+  /// Records every pointer or reference parameter as modified.
+  void markAllMemoryParamsModified();
+  /// Records that the function writes PVD, unless its caller cannot see the
+  /// write. A null PVD stands for the object or a target not known.
+  void markParamModified(const clang::ParmVarDecl* PVD);
   /// Sets E's corresponding VarData (or all its child nodes) to
   /// required/not required. For isReq==true, checks if the current mode is
   /// markingMode and nonLinearMode. E could be DeclRefExpr,
   /// ArraySubscriptExpr or MemberExpr.
   void setIsRequired(const clang::Expr* E, bool isReq = true);
+  /// Runs \p Traverse as a branch of the current block, which may or may not
+  /// be taken. \returns what the branch changed, kept apart from the block
+  /// for the caller to merge.
+  std::unique_ptr<VarsData> traverseBranch(llvm::function_ref<void()> Traverse);
+  /// The statement as written that \p S is, or that the CFG split it from.
+  const clang::Stmt* asWritten(const clang::Stmt* S) const;
+  /// The innermost checkpointed loop with \p S in its body, or null.
+  const clang::Stmt* getCheckpointedLoop(const clang::Stmt* S) const;
+  /// Marks as required every value \p S reads in the body of \p Loop, but
+  /// for the variables declared in that body, which it records from \p S.
+  void markReads(const clang::Stmt* S, const clang::Stmt* Loop);
 
   //// Modes Setters
   /// Sets the mode manually
@@ -95,6 +124,8 @@ public:
 
   /// Visitors
   void Analyze(const DiffRequest& request);
+  /// One pass of the analysis over the body of the function of \p request.
+  void AnalyzeOnce(const DiffRequest& request);
 
   void VisitCFGBlock(const clang::CFGBlock& block);
 

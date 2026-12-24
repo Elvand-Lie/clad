@@ -10,8 +10,10 @@
 
 #include "Compatibility.h"
 
+#include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Stmt.h"
 #include "clang/AST/StmtVisitor.h"
 #include "clang/Basic/Version.h"
 #include "clang/Sema/Scope.h"
@@ -28,6 +30,7 @@ namespace clang {
 namespace clad {
 namespace utils {
 
+  /// \ingroup astutils
   class StmtClone : public clang::StmtVisitor<StmtClone, clang::Stmt*>  {
   public:
   private:
@@ -103,6 +106,7 @@ namespace utils {
     DECLARE_CLONE_FN(ImplicitValueInitExpr)
     DECLARE_CLONE_FN(ExtVectorElementExpr)
     DECLARE_CLONE_FN(UnaryExprOrTypeTraitExpr)
+    DECLARE_CLONE_FN(TypeTraitExpr)
     DECLARE_CLONE_FN(CallExpr)
     DECLARE_CLONE_FN(CUDAKernelCallExpr)
     DECLARE_CLONE_FN(ShuffleVectorExpr)
@@ -129,9 +133,15 @@ namespace utils {
     DECLARE_CLONE_FN(MSPropertyRefExpr)
     DECLARE_CLONE_FN(SubstNonTypeTemplateParmExpr)
     DECLARE_CLONE_FN(CXXScalarValueInitExpr)
+    DECLARE_CLONE_FN(CXXNewExpr)
     DECLARE_CLONE_FN(ConstantExpr)
-    DECLARE_CLONE_FN(ValueStmt)
     DECLARE_CLONE_FN(LambdaExpr)
+    DECLARE_CLONE_FN(BinaryConditionalOperator)
+    DECLARE_CLONE_FN(AttributedStmt)
+    DECLARE_CLONE_FN(CXXInheritedCtorInitExpr)
+#if CLANG_VERSION_MAJOR >= 16
+    DECLARE_CLONE_FN(CXXParenListInitExpr)
+#endif // CLANG_VERSION_MAJOR >= 16
 
     clang::Stmt* VisitStmt(clang::Stmt*);
   };
@@ -144,26 +154,6 @@ namespace utils {
     clang::Stmt* clonedStmt = Visit(const_cast<StmtTy*>(S));
     return static_cast<StmtTy*>(clonedStmt);
   }
-
-  class ReferencesUpdater :
-    public clang::RecursiveASTVisitor<ReferencesUpdater> {
-  private:
-    clang::Sema& m_Sema; // We don't own.
-    clang::Scope* m_CurScope; // We don't own.
-    const clang::FunctionDecl* m_Function; // We don't own.
-    const std::unordered_map<const clang::VarDecl*, clang::VarDecl*>&
-        m_DeclReplacements; // We don't own.
-  public:
-    ReferencesUpdater(
-        clang::Sema& SemaRef, clang::Scope* S, const clang::FunctionDecl* FD,
-        const std::unordered_map<const clang::VarDecl*, clang::VarDecl*>&
-            DeclReplacements);
-    bool VisitDeclRefExpr(clang::DeclRefExpr* DRE);
-    bool VisitStmt(clang::Stmt* S);
-    /// Used to update the size expression of QT
-    /// if QT is VariableArrayType.
-    void updateType(clang::QualType QT);
-  };
 } // namespace utils
 } // namespace clad
 

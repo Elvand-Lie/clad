@@ -14,10 +14,9 @@
 #include "llvm/ADT/StringRef.h"
 
 namespace clad {
+/// \ingroup visitors
 class ReverseModeForwPassVisitor : public ReverseModeVisitor {
 private:
-  Stmts m_Globals;
-
   llvm::SmallVector<clang::ParmVarDecl*, 8> BuildParams(DiffParams& diffParams);
 
 public:
@@ -31,14 +30,15 @@ public:
   clang::Expr* dfdx() override { return nullptr; }
   DelayedStoreResult DelayedGlobalStoreAndRef(clang::Expr* E,
                                               llvm::StringRef prefix = "_t",
-                                              bool forceStore = false) override;
-  StmtDiff StoreAndRestore(clang::Expr* E, llvm::StringRef prefix = "_t",
-                           bool moveToTape = false) override;
+                                              bool forceStore = false,
+                                              bool isNeeded = true) override;
+  StmtDiff StoreAndRestore(
+      clang::Expr* E, llvm::StringRef prefix = "_t", bool moveToTape = false,
+      llvm::SmallVectorImpl<clang::Stmt*>* restoreAgain = nullptr) override;
   DeclDiff<clang::VarDecl>
   DifferentiateVarDecl(const clang::VarDecl* VD,
                        bool keepLocal = false) override;
 
-  StmtDiff ProcessSingleStmt(const clang::Stmt* S);
   StmtDiff VisitCompoundStmt(const clang::CompoundStmt* CS) override;
   StmtDiff VisitDeclRefExpr(const clang::DeclRefExpr* DRE) override;
   StmtDiff VisitUnaryOperator(const clang::UnaryOperator* UnOp) override;

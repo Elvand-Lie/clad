@@ -4,6 +4,7 @@
 // RUN: ./Pointers.out | %filecheck_exec %s
 
 #include "clad/Differentiator/Differentiator.h"
+#include <memory>
 
 double nonMemFn(double i) {
   return i*i;
@@ -14,6 +15,14 @@ double nonMemFn(double i) {
 // CHECK-NEXT:         *_d_i += i * 1;
 // CHECK-NEXT:     }
 // CHECK-NEXT: }
+
+struct ParenthesizedMember { double x; };
+
+double parenthesizedMember(double x) {
+  ParenthesizedMember s{x};
+  ParenthesizedMember* p = &s;
+  return (*p).x * x;
+}
 
 double minimalPointer(double x) {
   double* const p = &x;
@@ -282,6 +291,128 @@ double newAndDeletePointer(double i, double j) {
 // CHECK-NEXT:     delete [] _d_r;
 // CHECK-NEXT: }
 
+double condNewPointer(double x, int n) {
+  double* p = n > 0 ? new double[n]() : nullptr;
+  p[0] = x * x;
+  double r = p[0];
+  delete[] p;
+  return r;
+}
+
+// CHECK: void condNewPointer_grad_0(double x, int n, double *_d_x) {
+// CHECK-NEXT:     int _d_n = 0;
+// CHECK-NEXT:     double *_d_p = n > 0 ? new double [n](/*implicit*/(double{{[ ]?}}[])0) : nullptr;
+// CHECK-NEXT:     double *p = n > 0 ? new double [n](/*implicit*/(double{{[ ]?}}[])0) : nullptr;
+// CHECK-NEXT:     p[0] = x * x;
+// CHECK-NEXT:     double _d_r = 0.;
+// CHECK-NEXT:     double r = p[0];
+// CHECK-NEXT:     _d_r += 1;
+// CHECK-NEXT:     _d_p[0] += _d_r;
+// CHECK-NEXT:     {
+// CHECK-NEXT:         double _r_d0 = _d_p[0];
+// CHECK-NEXT:         _d_p[0] = 0.;
+// CHECK-NEXT:         *_d_x += _r_d0 * x;
+// CHECK-NEXT:         *_d_x += x * _r_d0;
+// CHECK-NEXT:     }
+// CHECK-NEXT:     delete [] p;
+// CHECK-NEXT:     delete [] _d_p;
+// CHECK-NEXT: }
+
+double placementNewPointer(double x) {
+  double buf[1] = {x};
+  double* p = buf;
+  new (p++) double(buf[0] * x);
+  return buf[0] * x;
+}
+
+// CHECK: void placementNewPointer_grad(double x, double *_d_x) {
+// CHECK-NEXT:     double _d_buf[1] = {0};
+// CHECK-NEXT:     double buf[1] = {x};
+// CHECK-NEXT:     double *_d_p = _d_buf;
+// CHECK-NEXT:     double *p = buf;
+// CHECK-NEXT:     _d_p++;
+// CHECK-NEXT:     double *_t0 = p++;
+// CHECK-NEXT:     double _t1 = *(double *)_t0;
+// CHECK-NEXT:     new (_t0) double(buf[0] * x);
+// CHECK-NEXT:     {
+// CHECK-NEXT:         _d_buf[0] += 1 * x;
+// CHECK-NEXT:         *_d_x += buf[0] * 1;
+// CHECK-NEXT:     }
+// CHECK-NEXT:     {
+// CHECK-NEXT:         _d_p--;
+// CHECK-NEXT:         *(double *)_t0 = _t1;
+// CHECK-NEXT:         double _r_d0 = *(double *)_d_p;
+// CHECK-NEXT:         *(double *)_d_p = 0.;
+// CHECK-NEXT:         _d_buf[0] += _r_d0 * x;
+// CHECK-NEXT:         *_d_x += buf[0] * _r_d0;
+// CHECK-NEXT:     }
+// CHECK-NEXT:     *_d_x += _d_buf[0];
+// CHECK-NEXT: }
+
+// The reverse sweep puts back the null p held before it was assigned, and
+// the delete runs after the sweep: it deletes the value p was deleted with.
+double assignedNewPointer(double x) {
+  double* p = nullptr;
+  p = new double[2]();
+  p[0] = x * x;
+  double r = p[0];
+  delete[] p;
+  return r;
+}
+
+// CHECK: void assignedNewPointer_grad(double x, double *_d_x) {
+// CHECK-NEXT:     double *_d_p = nullptr;
+// CHECK-NEXT:     double *p = nullptr;
+// CHECK-NEXT:     double *_t0 = _d_p;
+// CHECK-NEXT:     _d_p = new double [2](/*implicit*/(double{{[ ]?}}[2])0);
+// CHECK-NEXT:     p = new double [2](/*implicit*/(double{{[ ]?}}[2])0);
+// CHECK-NEXT:     p[0] = x * x;
+// CHECK-NEXT:     double _d_r = 0.;
+// CHECK-NEXT:     double r = p[0];
+// CHECK-NEXT:     double *_t1 = p;
+// CHECK-NEXT:     double *_t2 = _d_p;
+// CHECK-NEXT:     _d_r += 1;
+// CHECK-NEXT:     _d_p[0] += _d_r;
+// CHECK-NEXT:     {
+// CHECK-NEXT:         double _r_d0 = _d_p[0];
+// CHECK-NEXT:         _d_p[0] = 0.;
+// CHECK-NEXT:         *_d_x += _r_d0 * x;
+// CHECK-NEXT:         *_d_x += x * _r_d0;
+// CHECK-NEXT:     }
+// CHECK-NEXT:     _d_p = _t0;
+// CHECK-NEXT:     delete [] _t1;
+// CHECK-NEXT:     delete [] _t2;
+// CHECK-NEXT: }
+
+double condPointerToPointer(double x, int c) {
+  double y = 0;
+  double* p = &y;
+  double* q = &y;
+  double** r = c ? &p : &q;
+  **r = x * x;
+  return y;
+}
+
+// CHECK: void condPointerToPointer_grad_0(double x, int c, double *_d_x) {
+// CHECK-NEXT:     int _d_c = 0;
+// CHECK-NEXT:     double _d_y = 0.;
+// CHECK-NEXT:     double y = 0;
+// CHECK-NEXT:     double *_d_p = &_d_y;
+// CHECK-NEXT:     double *p = &y;
+// CHECK-NEXT:     double *_d_q = &_d_y;
+// CHECK-NEXT:     double *q = &y;
+// CHECK-NEXT:     double **_d_r = c ? &_d_p : &_d_q;
+// CHECK-NEXT:     double **r = c ? &p : &q;
+// CHECK-NEXT:     **r = x * x;
+// CHECK-NEXT:     _d_y += 1;
+// CHECK-NEXT:     {
+// CHECK-NEXT:         double _r_d0 = **_d_r;
+// CHECK-NEXT:         **_d_r = 0.;
+// CHECK-NEXT:         *_d_x += _r_d0 * x;
+// CHECK-NEXT:         *_d_x += x * _r_d0;
+// CHECK-NEXT:     }
+// CHECK-NEXT: }
+
 struct T {
   double x;
   int y;
@@ -301,7 +432,7 @@ double structPointer (double x) {
 // CHECK-NEXT:     double res = t->x;
 // CHECK-NEXT:     _d_res += 1;
 // CHECK-NEXT:     _d_t->x += _d_res;
-// CHECK-NEXT:     *_d_x += *_d_t.x;
+// CHECK-NEXT:     *_d_x += (*_d_t).x;
 // CHECK-NEXT:     delete t;
 // CHECK-NEXT:     delete _d_t;
 // CHECK-NEXT: }
@@ -487,10 +618,57 @@ double pointerAliasing(double x) {
 }
 
 
+// A parameter named like the adjoint of another: the reverse_forw names that
+// adjoint _d_x0, as the pullback does.
+void scaleBy(double* x, double _d_x) { x[0] *= _d_x; }
+double callScale(double a, double k) {
+  double v[1] = {a};
+  scaleBy(v, k);
+  return v[0] * v[0];
+}
+
+double constPtrTable(const double* a) {
+  const double* ptrs[2] = {a, a + 1};
+  const double* p = ptrs[1];
+  return *ptrs[0] * *p;
+}
+
+double constPtrTableVLA(const double* a, int n) {
+  #pragma clang diagnostic push
+  #pragma clang diagnostic ignored "-Wunknown-warning-option"
+  #pragma clang diagnostic ignored "-Wvla-cxx-extension"
+  const double* ptrs[n];
+  #pragma clang diagnostic pop
+  ptrs[0] = a;
+  ptrs[1] = a + 1;
+  const double* p = ptrs[1];
+  return *ptrs[0] * *p;
+}
+
 #define NON_MEM_FN_TEST(var)\
 res[0]=0;\
 var.execute(5,res);\
 printf("%.2f\n", res[0]);
+
+// std::addressof and __builtin_addressof take the address of their argument,
+// and are differentiated as `&` is.
+double viaBuiltinAddressof(double x) {
+  double* p = __builtin_addressof(x);
+  return *p * 3;
+}
+
+// What std::addressof is for: a type whose operator& does not give its
+// address. Neither the derivative nor its adjoint calls it.
+struct Box {
+  double v;
+  Box* operator&() { return nullptr; }
+  const Box* operator&() const { return nullptr; }
+};
+double viaAddressofOfBox(double x) {
+  Box b{x};
+  Box* p = std::addressof(b);
+  return p->v * p->v;
+}
 
 int main() {
   auto nonMemFnPtr = &nonMemFn;
@@ -585,8 +763,28 @@ int main() {
   d_newAndDeletePointer.execute(5, 7, &d_i, &d_j);
   printf("%.2f %.2f\n", d_i, d_j); // CHECK-EXEC: 9.00 7.00
 
-  auto d_structPointer = clad::gradient(structPointer);
+  auto d_condNewPointer = clad::gradient(condNewPointer, "x");
   double d_x = 0;
+  d_condNewPointer.execute(5, 2, &d_x);
+  printf("%.2f\n", d_x); // CHECK-EXEC: 10.00
+
+  auto d_placementNewPointer = clad::gradient(placementNewPointer);
+  d_x = 0;
+  d_placementNewPointer.execute(3, &d_x);
+  printf("%.2f\n", d_x); // CHECK-EXEC: 27.00
+
+  auto d_assignedNewPointer = clad::gradient(assignedNewPointer);
+  d_x = 0;
+  d_assignedNewPointer.execute(5, &d_x);
+  printf("%.2f\n", d_x); // CHECK-EXEC: 10.00
+
+  auto d_condPointerToPointer = clad::gradient(condPointerToPointer, "x");
+  d_x = 0;
+  d_condPointerToPointer.execute(3, 1, &d_x);
+  printf("%.2f\n", d_x); // CHECK-EXEC: 6.00
+
+  auto d_structPointer = clad::gradient(structPointer);
+  d_x = 0;
   d_structPointer.execute(5, &d_x);
   printf("%.2f\n", d_x); // CHECK-EXEC: 1.00
 
@@ -612,4 +810,91 @@ int main() {
   double d_x_1750 = 0;
   d_ptrAliasing.execute(5.0, &d_x_1750);
   printf("%.2f\n", d_x_1750); // CHECK-EXEC: 3.00
+
+  auto d_parenthesizedMember = clad::gradient(parenthesizedMember);
+  double d_parenthesized_x = 0;
+  d_parenthesizedMember.execute(2, &d_parenthesized_x);
+  printf("%.2f\n", d_parenthesized_x); // CHECK-EXEC: 4.00
+
+  // (a k)^2: {2 a k^2, 2 a^2 k}
+  double d_a = 0, d_k = 0;
+  clad::gradient(callScale).execute(2, 3, &d_a, &d_k);
+  printf("%.2f %.2f\n", d_a, d_k); // CHECK-EXEC: 36.00 24.00
+
+  double table[2] = {2, 3}, d_table[2] = {0, 0};
+  clad::gradient(constPtrTable).execute(table, d_table);
+  printf("%.2f %.2f\n", d_table[0], d_table[1]); // CHECK-EXEC: 3.00 2.00
+
+  d_table[0] = d_table[1] = 0;
+  clad::gradient(constPtrTableVLA, "a").execute(table, 2, d_table);
+  printf("%.2f %.2f\n", d_table[0], d_table[1]); // CHECK-EXEC: 3.00 2.00
+
+  double d_bao = 0, d_box = 0;
+  clad::gradient(viaBuiltinAddressof).execute(3, &d_bao);
+  clad::gradient(viaAddressofOfBox).execute(3, &d_box);
+  printf("%.2f %.2f\n", d_bao, d_box); // CHECK-EXEC: 3.00 6.00
 }
+
+// CHECK: void parenthesizedMember_grad(double x, double *_d_x) {
+// CHECK-NEXT:     ParenthesizedMember _d_s = {0.};
+// CHECK-NEXT:     ParenthesizedMember s{x};
+// CHECK-NEXT:     ParenthesizedMember *_d_p = &_d_s;
+// CHECK-NEXT:     ParenthesizedMember *p = &s;
+// CHECK-NEXT:     {
+// CHECK-NEXT:         (*_d_p).x += 1 * x;
+// CHECK-NEXT:         *_d_x += (*p).x * 1;
+// CHECK-NEXT:     }
+// CHECK-NEXT:     *_d_x += _d_s.x;
+// CHECK-NEXT: }
+
+// CHECK: void scaleBy_reverse_forw(double *x, double _d_x, double *_d_x0, double _d__d_x, clad::restore_tracker &_tracker0) {
+
+// CHECK: void constPtrTable_grad(const double *a, double *_d_a) {
+// CHECK-NEXT:     double *_d_ptrs[2] = {_d_a, _d_a + 1};
+// CHECK-NEXT:     const double *ptrs[2] = {a, a + 1};
+// CHECK-NEXT:     double *_d_p = _d_ptrs[1];
+// CHECK-NEXT:     const double *p = ptrs[1];
+// CHECK-NEXT:     {
+// CHECK-NEXT:         *_d_ptrs[0] += 1 * *p;
+// CHECK-NEXT:         *_d_p += *ptrs[0] * 1;
+// CHECK-NEXT:     }
+// CHECK-NEXT: }
+
+// CHECK: void constPtrTableVLA_grad_0(const double *a, int n, double *_d_a) {
+// CHECK-NEXT:     int _d_n = 0;
+// CHECK-NEXT:     const double *ptrs[n];
+// CHECK-NEXT:     double *_d_ptrs[n];
+// CHECK-NEXT:     clad::zero_init(_d_ptrs, n);
+// CHECK-NEXT:     double *_t0 = _d_ptrs[0];
+// CHECK-NEXT:     _d_ptrs[0] = _d_a;
+// CHECK-NEXT:     ptrs[0] = a;
+// CHECK-NEXT:     double *_t1 = _d_ptrs[1];
+// CHECK-NEXT:     _d_ptrs[1] = _d_a + 1;
+// CHECK-NEXT:     ptrs[1] = a + 1;
+// CHECK-NEXT:     double *_d_p = _d_ptrs[1];
+// CHECK-NEXT:     const double *p = ptrs[1];
+// CHECK-NEXT:     {
+// CHECK-NEXT:         *_d_ptrs[0] += 1 * *p;
+// CHECK-NEXT:         *_d_p += *ptrs[0] * 1;
+// CHECK-NEXT:     }
+// CHECK-NEXT:     _d_ptrs[1] = _t1;
+// CHECK-NEXT:     _d_ptrs[0] = _t0;
+// CHECK-NEXT: }
+
+// CHECK: void viaBuiltinAddressof_grad(double x, double *_d_x) {
+// CHECK-NEXT:     double *_d_p = clad_addressof(*_d_x);
+// CHECK-NEXT:     double *p = __builtin_addressof(x);
+// CHECK-NEXT:     *_d_p += 1 * 3;
+// CHECK-NEXT: }
+
+// CHECK: void viaAddressofOfBox_grad(double x, double *_d_x) {
+// CHECK-NEXT:     Box _d_b = {0.};
+// CHECK-NEXT:     Box b{x};
+// CHECK-NEXT:     Box *_d_p = clad_addressof(_d_b);
+// CHECK-NEXT:     Box *p = std::addressof(b);
+// CHECK-NEXT:     {
+// CHECK-NEXT:         _d_p->v += 1 * p->v;
+// CHECK-NEXT:         _d_p->v += p->v * 1;
+// CHECK-NEXT:     }
+// CHECK-NEXT:     *_d_x += _d_b.v;
+// CHECK-NEXT: }

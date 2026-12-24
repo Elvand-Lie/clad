@@ -2,9 +2,13 @@
 // RUN:     --cuda-gpu-arch=%cudaarch %cudaldflags -oThrustTransformReduce.out \
 // RUN:     -Xclang -verify %s 2>&1 | %filecheck %s
 //
-// RUN: %cudarun ./ThrustTransformReduce.out | %filecheck_exec %s
+// RUN: %if cuda-runtime %{ %cudarun ./ThrustTransformReduce.out | %filecheck_exec %s %}
 //
-// REQUIRES: cuda-runtime
+// REQUIRES: cuda-compile
+//
+// Two of the reductions here transform with thrust::identity, which CCCL
+// 3.0 removed, so there is nothing to name on a CUDA 13 toolkit.
+// UNSUPPORTED: cccl-3
 //
 // expected-no-diagnostics
 
@@ -34,7 +38,7 @@ double transform_reduce_plus_negate(const thrust::device_vector<double>& vec) {
 // CHECK-NEXT:     thrust::negate<double> _r2 = {};
 // CHECK-NEXT:     double _r3 = 0.;
 // CHECK-NEXT:     thrust::plus<double> _r4 = {};
-// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback(std::begin(vec), std::end(vec), thrust::negate<double>(), 0., thrust::plus<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
+// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback{{(<.*>)?}}(std::begin(vec), std::end(vec), thrust::negate<double>(), 0., thrust::plus<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
 // CHECK-NEXT: }
 // CHECK-NEXT: }
 
@@ -48,7 +52,7 @@ double transform_reduce_max_negate(const thrust::device_vector<double>& vec) {
 // CHECK-NEXT:     thrust::negate<double> _r2 = {};
 // CHECK-NEXT:     double _r3 = 0.;
 // CHECK-NEXT:     thrust::maximum<double> _r4 = {};
-// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback(std::begin(vec), std::end(vec), thrust::negate<double>(), 0., thrust::maximum<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
+// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback{{(<.*>)?}}(std::begin(vec), std::end(vec), thrust::negate<double>(), 0., thrust::maximum<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
 // CHECK-NEXT: }
 // CHECK-NEXT: }
 
@@ -62,7 +66,7 @@ double transform_reduce_plus_identity(const thrust::device_vector<double>& vec) 
 // CHECK-NEXT:     thrust::identity<double> _r2 = {};
 // CHECK-NEXT:     double _r3 = 0.;
 // CHECK-NEXT:     thrust::plus<double> _r4 = {};
-// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback(std::begin(vec), std::end(vec), thrust::identity<double>(), 0., thrust::plus<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
+// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback{{(<.*>)?}}(std::begin(vec), std::end(vec), thrust::identity<double>(), 0., thrust::plus<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
 // CHECK-NEXT: }
 // CHECK-NEXT: }
 
@@ -76,7 +80,7 @@ double transform_reduce_max_identity(const thrust::device_vector<double>& vec) {
 // CHECK-NEXT:     thrust::identity<double> _r2 = {};
 // CHECK-NEXT:     double _r3 = 0.;
 // CHECK-NEXT:     thrust::maximum<double> _r4 = {};
-// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback(std::begin(vec), std::end(vec), thrust::identity<double>(), 0., thrust::maximum<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
+// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback{{(<.*>)?}}(std::begin(vec), std::end(vec), thrust::identity<double>(), 0., thrust::maximum<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
 // CHECK-NEXT: }
 // CHECK-NEXT: }
 
@@ -90,7 +94,7 @@ double transform_reduce_min_negate(const thrust::device_vector<double>& vec) {
 // CHECK-NEXT:     thrust::negate<double> _r2 = {};
 // CHECK-NEXT:     double _r3 = 0.;
 // CHECK-NEXT:     thrust::minimum<double> _r4 = {};
-// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback(std::begin(vec), std::end(vec), thrust::negate<double>(), 100., thrust::minimum<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
+// CHECK-NEXT:     clad::custom_derivatives::thrust::transform_reduce_pullback{{(<.*>)?}}(std::begin(vec), std::end(vec), thrust::negate<double>(), 100., thrust::minimum<double>(), 1, &_r0, &_r1, &_r2, &_r3, &_r4);
 // CHECK-NEXT: }
 // CHECK-NEXT: }
 

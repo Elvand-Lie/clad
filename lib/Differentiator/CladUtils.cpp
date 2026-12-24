@@ -1,20 +1,24 @@
 #include "clad/Differentiator/CladUtils.h"
+
 #include "clad/Differentiator/Compatibility.h"
 
 #include "ConstantFolder.h"
+#include "Diagnostics.h"
 
 #include "clang/AST/APValue.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
+#include "clang/AST/DeclAccessPair.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/OperationKinds.h"
 #include "clang/AST/ParentMapContext.h"
-#include "clang/AST/QualTypeNames.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Stmt.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/AST/TemplateName.h"
 #include "clang/AST/Type.h"
 #include "clang/Analysis/AnalysisDeclContext.h"
@@ -24,21 +28,48 @@
 #include "clang/Basic/PartialDiagnostic.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/Specifiers.h"
+#include "clang/Sema/Initialization.h"
 #include "clang/Sema/Lookup.h"
+#include "clang/Sema/Overload.h"
+#include "clang/Sema/Ownership.h"
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/TemplateDeduction.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APSInt.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
 
+#include <algorithm>
 #include <memory>
+#include <set>
 #include <vector>
 
 using namespace clang;
 namespace clad {
   namespace utils {
+
+  clang::Sema::SemaDiagnosticBuilder diag(clang::Sema& S, CladDiag D,
+                                          clang::SourceLocation Loc) {
+    unsigned ID =
+        S.Diags.getDiagnosticIDs()->getCustomDiagID(severityOf(D), textOf(D));
+    return S.Diag(Loc, ID);
+  }
+  const Stmt* SkipLikelihoodHints(const Stmt* S) {
+    while (const auto* AS = dyn_cast<AttributedStmt>(S)) {
+      for (const Attr* A : AS->getAttrs())
+        if (!isa<LikelyAttr, UnlikelyAttr>(A))
+          return S;
+      S = AS->getSubStmt();
+    }
+    return S;
+  }
+
     static SourceLocation noLoc{};
 
     std::string ComputeEffectiveFnName(const FunctionDecl* FD) {
@@ -143,16 +174,27 @@ namespace clad {
       return CS;
     }
 
-    bool hasEmptyBody(const clang::FunctionDecl* FD) {
+    bool hasNoopDerivativeAttribute(const clang::FunctionDecl* FD) {
       FD = FD->getCanonicalDecl();
       if (const FunctionDecl* TIP = FD->getTemplateInstantiationPattern())
         FD = TIP;
-      // Derivatives with real locations are user-provided ones. If a
-      // user-provided derivative doesn't have a body at this point, we consider
-      // it to be empty.
-      if (!FD->hasBody())
-        return FD->getLocation().isValid();
-      return utils::unwrapIfSingleStmt(FD->getBody()) == nullptr;
+      for (const auto* A :
+           FD->getMostRecentDecl()->specific_attrs<clang::AnnotateAttr>())
+        if (A->getAnnotation() == "noop_derivative")
+          return true;
+      return false;
+    }
+
+    bool isNoopDerivative(const clang::FunctionDecl* FD) {
+      if (hasNoopDerivativeAttribute(FD))
+        return true;
+      FD = FD->getCanonicalDecl();
+      if (const FunctionDecl* TIP = FD->getTemplateInstantiationPattern())
+        FD = TIP;
+      // A derivative without a body is defined elsewhere, e.g. in another
+      // translation unit, and has to be called.
+      Stmt* Body = FD->getBody();
+      return Body && utils::unwrapIfSingleStmt(Body) == nullptr;
     }
 
     CompoundStmt* PrependAndCreateCompoundStmt(ASTContext& C, Stmt* initial,
@@ -206,22 +248,12 @@ namespace clad {
       }
     }
 
-    // Adds a namespace specifier to the given type if the type is not already an elaborated type.
-    clang::QualType AddNamespaceSpecifier(clang::Sema& semaRef, clang::ASTContext &C, clang::QualType QT) {
-      auto typePtr = QT.getTypePtr();
-      if (typePtr->isRecordType() && !clad_compat::isElaboratedType(QT)) {
-        CXXScopeSpec CSS;
-        const clang::CXXRecordDecl* recordDecl = typePtr->getAsCXXRecordDecl();
-        const auto* declContext =
-            static_cast<const clang::DeclContext*>(recordDecl);
-        utils::BuildNNS(semaRef, const_cast<clang::DeclContext*>(declContext), CSS);
-        clad_compat::NestedNameSpecifierTy NS = CSS.getScopeRep();
-        if (clad_compat::hasNNSPrefix(NS))
-          return clad_compat::getElaboratedType(
-              C, clad_compat::ElaboratedTypeKeyword_None,
-              clad_compat::getNNSPrefix(NS), QT);
-      }
-      return QT;
+    const DeclContext* GetCustomDerivativeLookupContext(const Decl* Found) {
+      const DeclContext* DC = Found->getDeclContext();
+      if (DC->isFunctionOrMethod())
+        if (const auto* ND = dyn_cast<NamedDecl>(Found))
+          DC = ND->getUnderlyingDecl()->getDeclContext();
+      return DC;
     }
 
     DeclContext* FindDeclContext(clang::Sema& semaRef, clang::DeclContext* DC1,
@@ -305,6 +337,147 @@ namespace clad {
       return Result;
     }
 
+    /// Whether code in `Where` can name `T` as it is spelled. decltype and
+    /// typeof sugar is spelled as its expression, whose names may resolve only
+    /// where it was written. A pointer or function type is as nameable as its
+    /// parts. Otherwise what has to be reachable is the head
+    /// of the spelling -- the typedef, using declaration or tag it names: not
+    /// local to a function `Where` is outside of; where it is a non-public
+    /// member, declared in a class enclosing `Where`; and where it prints
+    /// unqualified, declared in a scope enclosing `Where`.
+    static bool isSpellableFrom(QualType T, const DeclContext* Where) {
+      const NamedDecl* D = nullptr;
+      bool Unqualified = false;
+      const Type* Ty = T.getTypePtr();
+      for (;;) {
+        if (isa<DecltypeType, TypeOfExprType>(Ty))
+          return false;
+#if CLANG_VERSION_MAJOR >= 22
+        // The size_t clang gives sizeof prints as __size_t, which no code
+        // declares (llvm/llvm-project#143653).
+        if (isa<PredefinedSugarType>(Ty))
+          return false;
+#endif
+        D = clad_compat::getSpelledName(Ty, Unqualified);
+        if (D)
+          break;
+        QualType Next = Ty->getLocallyUnqualifiedSingleStepDesugaredType();
+        if (Next.getTypePtr() == Ty)
+          break;
+        Ty = Next.getTypePtr();
+      }
+      auto IsSpellable = [Where](QualType P) {
+        return isSpellableFrom(P, Where);
+      };
+      if (const auto* PT = dyn_cast<PointerType>(Ty))
+        return IsSpellable(PT->getPointeeType());
+      if (const auto* FPT = dyn_cast<FunctionProtoType>(Ty))
+        return IsSpellable(FPT->getReturnType()) &&
+               llvm::all_of(FPT->param_types(), IsSpellable);
+      if (D && Unqualified) {
+        // Inline and anonymous namespaces, and linkage specifications, make
+        // their names visible in the enclosing scope.
+        const DeclContext* DC = D->getDeclContext()->getRedeclContext();
+        while (const auto* NS = dyn_cast<NamespaceDecl>(DC)) {
+          if (!NS->isInline() && !NS->isAnonymousNamespace())
+            break;
+          DC = NS->getParent()->getRedeclContext();
+        }
+        if (Where ? !DC->Encloses(Where) : !DC->isTranslationUnit())
+          return false;
+      }
+      for (; D; D = dyn_cast<NamedDecl>(D->getDeclContext())) {
+        const DeclContext* DC = D->getDeclContext();
+        if (DC->isFunctionOrMethod() && !(Where && DC->Encloses(Where)))
+          return false;
+        AccessSpecifier AS = D->getAccess();
+        if (AS != AS_public && AS != AS_none && !(Where && DC->Encloses(Where)))
+          return false;
+      }
+      return true;
+    }
+
+    Expr*
+    BuildDeclarationNameExpr(Sema& S, const CXXScopeSpec& SS, LookupResult& R,
+                             bool ADL,
+                             const TemplateArgumentListInfo* TemplateArgs) {
+      if (!TemplateArgs)
+        return S.BuildDeclarationNameExpr(SS, R, ADL).get();
+      // Clang drops, without a word, template arguments whose angle brackets
+      // have no location.
+      assert(TemplateArgs->getLAngleLoc().isValid() &&
+             "template arguments need a location");
+      return S
+          .BuildTemplateIdExpr(SS, /*TemplateKWLoc=*/{}, R, ADL, TemplateArgs)
+          .get();
+    }
+
+    const LambdaExpr* getLambdaInit(const VarDecl* VD) {
+      const Expr* Init = VD ? VD->getInit() : nullptr;
+      if (!Init)
+        return nullptr;
+      if (const auto* EWC = dyn_cast<ExprWithCleanups>(Init))
+        Init = EWC->getSubExpr();
+      return dyn_cast<LambdaExpr>(Init->IgnoreImplicit());
+    }
+
+    QualType getUnsignedType(QualType T, const ASTContext& C) {
+      T = T.getNonReferenceType().getUnqualifiedType();
+      if (clad_compat::isPromotableIntegerType(C, T))
+        T = C.getPromotedIntegerType(T);
+      return T->isUnsignedIntegerType() ? T : C.getCorrespondingUnsignedType(T);
+    }
+
+    QualType getSpellableType(QualType T, const DeclContext* Where,
+                              const ASTContext& C) {
+      for (QualType Cur = T;;) {
+        if (isSpellableFrom(Cur, Where))
+          return Cur;
+        QualType Next = Cur.getSingleStepDesugaredType(C);
+        if (Next != Cur) {
+          Cur = Next;
+          continue;
+        }
+        // No sugar is left to choose from: spell the parts instead.
+        auto Spell = [&](QualType P) { return getSpellableType(P, Where, C); };
+        const Type* Ty = Cur.getTypePtr();
+        QualType R;
+        if (const auto* PT = dyn_cast<PointerType>(Ty)) {
+          R = C.getPointerType(Spell(PT->getPointeeType()));
+        } else if (const auto* FPT = dyn_cast<FunctionProtoType>(Ty)) {
+          llvm::SmallVector<QualType, 4> Params;
+          for (QualType P : FPT->param_types())
+            Params.push_back(Spell(P));
+          R = C.getFunctionType(Spell(FPT->getReturnType()), Params,
+                                FPT->getExtProtoInfo());
+        } else {
+          return T;
+        }
+        return C.getQualifiedType(R, Cur.getLocalQualifiers());
+      }
+    }
+
+    FunctionDecl* ResolveOverload(Sema& S, Expr* lookup,
+                                  llvm::MutableArrayRef<Expr*> args) {
+      OverloadCandidateSet Candidates(noLoc, OverloadCandidateSet::CSK_Normal);
+      if (lookup->hasPlaceholderType(BuiltinType::Overload)) {
+        auto* ULE =
+            cast<UnresolvedLookupExpr>(OverloadExpr::find(lookup).Expression);
+        ExprResult result;
+        S.buildOverloadedCallSet(S.getScopeForContext(S.CurContext), lookup,
+                                 ULE, args, noLoc, &Candidates, &result);
+      } else {
+        auto* FD = cast<FunctionDecl>(cast<DeclRefExpr>(lookup)->getDecl());
+        S.AddOverloadCandidate(FD, DeclAccessPair::make(FD, AS_public), args,
+                               Candidates);
+      }
+      OverloadCandidateSet::iterator Best = nullptr;
+      if (Candidates.BestViableFunction(S, lookup->getExprLoc(), Best) !=
+          OR_Success)
+        return nullptr;
+      return Best->Function;
+    }
+
     NamespaceDecl* LookupNSD(Sema& S, llvm::StringRef namespc, bool shouldExist,
                              DeclContext* DC) {
       ASTContext& C = S.getASTContext();
@@ -338,8 +511,40 @@ namespace clad {
       return SL;
     }
 
+    bool IsSameParam(const ValueDecl* A, const ValueDecl* B) {
+      const auto* PA = dyn_cast_or_null<ParmVarDecl>(A);
+      const auto* PB = dyn_cast_or_null<ParmVarDecl>(B);
+      if (A == B || !PA || !PB)
+        return A == B;
+      const auto* FA = dyn_cast<FunctionDecl>(PA->getDeclContext());
+      const auto* FB = dyn_cast<FunctionDecl>(PB->getDeclContext());
+      return FA && FB && FA->getCanonicalDecl() == FB->getCanonicalDecl() &&
+             PA->getFunctionScopeIndex() == PB->getFunctionScopeIndex();
+    }
+
     bool isArrayOrPointerType(clang::QualType QT) {
       return QT->isArrayType() || QT->isPointerType();
+    }
+
+    bool canUseHessianVectorProducts(const clang::FunctionDecl* FD) {
+      // The wrapper passes tangents and adjoints by position and the hessian
+      // matrix has no place for `this`.
+      if (const auto* MD = dyn_cast<CXXMethodDecl>(FD))
+        if (MD->isInstance())
+          return false;
+      for (const ParmVarDecl* PVD : FD->parameters()) {
+        QualType T = PVD->getType();
+        // The wrapper needs one tangent per parameter: a parameter the
+        // pushforward's signature filter skips leaves the wrapper and the
+        // pushforward disagreeing on positions.
+        if (!IsDifferentiableType(T))
+          return false;
+        // A reference tangent can be neither reseeded between directions nor
+        // zero-initialized for a parameter no direction runs through.
+        if (T->isReferenceType())
+          return false;
+      }
+      return true;
     }
 
     bool isLinearConstructor(const clang::CXXConstructorDecl* CD,
@@ -363,6 +568,27 @@ namespace clad {
       }
       // The constructor is linear
       return true;
+    }
+
+    bool isNoOpDestructorCall(const clang::CallExpr* CE) {
+      if (isa<CXXPseudoDestructorExpr>(CE->getCallee()))
+        return true;
+      // A trivial destructor runs no code; Sema does not even define one
+      // unless it is exported.
+      const auto* DD =
+          dyn_cast_or_null<CXXDestructorDecl>(CE->getDirectCallee());
+      return DD && DD->isTrivial();
+    }
+
+    bool isAddressOfCall(const clang::CallExpr* CE) {
+      const FunctionDecl* FD = CE->getDirectCallee();
+      if (!FD || CE->getNumArgs() != 1)
+        return false;
+      if (FD->getBuiltinID() == Builtin::BI__builtin_addressof)
+        return true;
+      // libstdc++ forwards std::addressof to std::__addressof.
+      return FD->isInStdNamespace() && FD->getDeclName().isIdentifier() &&
+             (FD->getName() == "addressof" || FD->getName() == "__addressof");
     }
 
     bool constructorReverseForwIsElidable(const clang::CXXConstructorDecl* CD,
@@ -394,8 +620,16 @@ namespace clad {
             isZero = val->getFloat().isZero();
         }
 
-        if (!(isa<DeclRefExpr>(init) || isa<CXXConstructExpr>(init) ||
-              isZero)) {
+        // A base or member built by a constructor that does more than copy
+        // its arguments, such as check them, cannot be built again from
+        // zero adjoints either.
+        const auto* CCE = dyn_cast<CXXConstructExpr>(init);
+        if (CCE &&
+            !constructorReverseForwIsElidable(CCE->getConstructor(), C)) {
+          isZeroOrCopyCtor = false;
+          break;
+        }
+        if (!(isa<DeclRefExpr>(init) || CCE || isZero)) {
           isZeroOrCopyCtor = false;
           break;
         }
@@ -421,14 +655,45 @@ namespace clad {
       return DeclarationNameInfo(II, noLoc);
     }
 
-    bool IsRealFunction(const clang::FunctionDecl* FD) {
+    bool IsRealFunction(const clang::FunctionDecl* FD, const CallExpr* CE) {
       if (isa<CXXMethodDecl>(FD) || !FD->getReturnType()->isRealType())
+        return false;
+      if (FD->isVariadic() && CE && CE->getNumArgs() > FD->getNumParams())
         return false;
       for (auto PVD : FD->parameters()) {
         if (!PVD->getType()->isRealType())
           return false;
       }
       return true;
+    }
+
+    const FunctionDecl* GetNumDiffTarget(Sema& S, const FunctionDecl* FD,
+                                         const CallExpr* CE) {
+      if (!IsRealFunction(FD, CE))
+        return nullptr;
+      const Builtin::Context& BI = S.getASTContext().BuiltinInfo;
+      auto addressable = [&](const FunctionDecl* F) {
+        unsigned ID = F->getBuiltinID();
+        return !ID || clad_compat::isDirectlyAddressable(BI, ID);
+      };
+      if (addressable(FD))
+        return FD;
+      // A builtin with no `__builtin_` prefix names itself, which the lookup
+      // below finds and skips as unaddressable.
+      StringRef Name = FD->getName();
+      Name.consume_front("__builtin_");
+      LookupResult R(S, &S.getASTContext().Idents.get(Name), noLoc,
+                     Sema::LookupOrdinaryName);
+      S.LookupQualifiedName(R, S.getASTContext().getTranslationUnitDecl());
+      // The library function itself, as clang knows it, not some other
+      // function that happens to share its name.
+      for (const NamedDecl* D : R) {
+        const auto* Lib = dyn_cast<FunctionDecl>(D->getUnderlyingDecl());
+        if (Lib && Lib->getBuiltinID() && addressable(Lib) &&
+            Lib->getNumParams() == FD->getNumParams())
+          return Lib;
+      }
+      return nullptr;
     }
 
     bool IsReferenceOrPointerArg(const Expr* arg) {
@@ -451,6 +716,7 @@ namespace clad {
       id.setIdentifier(GetIdentifierInfo(semaRef, memberName), noLoc);
       CXXScopeSpec SS;
       bool isArrow = base->getType()->isPointerType();
+      base = ParenthesizeMemberBase(semaRef, base);
       auto ME =
           semaRef
               .ActOnMemberAccessExpr(S, base, noLoc,
@@ -468,6 +734,23 @@ namespace clad {
 
     clang::ParenExpr* BuildParenExpr(clang::Sema& semaRef, clang::Expr* E) {
       return semaRef.ActOnParenExpr(noLoc, noLoc, E).getAs<ParenExpr>();
+    }
+
+    Expr* ParenthesizeMemberBase(Sema& semaRef, Expr* base) {
+      // A member access binds tighter than a prefix, binary or conditional
+      // operator, a C-style cast or a new-expression, so such a base needs
+      // parentheses to print back the same expression: `(&f)->x`, not `&f->x`.
+      const Expr* B = base->IgnoreImplicit();
+      const auto* UO = dyn_cast<UnaryOperator>(B);
+      const auto* OCE = dyn_cast<CXXOperatorCallExpr>(B);
+      bool postfixOCE = OCE && (OCE->getOperator() == OO_Call ||
+                                OCE->getOperator() == OO_Subscript ||
+                                OCE->getOperator() == OO_Arrow);
+      if ((UO && !UO->isPostfix()) || (OCE && !postfixOCE) ||
+          isa<BinaryOperator, AbstractConditionalOperator, CStyleCastExpr,
+              CXXNewExpr>(B))
+        return BuildParenExpr(semaRef, base);
+      return base;
     }
 
     clang::IdentifierInfo* GetIdentifierInfo(Sema& semaRef,
@@ -489,6 +772,14 @@ namespace clad {
       ParmVarDecl* PVD =
           ParmVarDecl::Create(C, DC, Loc, Loc, II, T, TSI, SC, defArg);
       return PVD;
+    }
+
+    void SetParams(FunctionDecl* FD, llvm::ArrayRef<ParmVarDecl*> params) {
+      FD->setParams(params);
+      // Scope depth is 0: these belong to a plain function, not to a nested
+      // function prototype.
+      for (unsigned i = 0; i < params.size(); ++i)
+        params[i]->setScopeInfo(/*scopeDepth=*/0, /*parameterIndex=*/i);
     }
 
     clang::QualType GetValueType(clang::QualType T) {
@@ -514,18 +805,6 @@ namespace clad {
         return canonicalType;
       }
       return valueType;
-    }
-
-    clang::Expr* BuildCladArrayInitByConstArray(clang::Sema& semaRef,
-                                                clang::Expr* constArrE) {
-      assert(isa<ConstantArrayType>(constArrE->getType()) &&
-             "Expected a constant array expression!");
-      ASTContext& C = semaRef.getASTContext();
-      auto CAT = cast<ConstantArrayType>(constArrE->getType());
-      Expr* sizeE = ConstantFolder::synthesizeLiteral(
-          clad_compat::getSizeType(C), C, CAT->getSize().getZExtValue());
-      llvm::SmallVector<Expr*, 2> args = {constArrE, sizeE};
-      return semaRef.ActOnInitList(noLoc, args, noLoc).get();
     }
 
     bool IsStaticMethod(const clang::FunctionDecl* FD) {
@@ -589,10 +868,17 @@ namespace clad {
     clang::QualType getNonConstType(clang::QualType T, clang::Sema& S) {
       bool isLValueRefType = T->isLValueReferenceType();
       if (const auto* CAT = llvm::dyn_cast<clang::ConstantArrayType>(T)) {
-        QualType elemType = GetNonConstValueType(T);
+        QualType elemType = getNonConstType(GetNonConstValueType(T), S);
         T = S.getASTContext().getConstantArrayType(
             elemType, CAT->getSize(), CAT->getSizeExpr(),
             CAT->getSizeModifier(), CAT->getIndexTypeCVRQualifiers());
+      } else if (const auto* VAT =
+                     llvm::dyn_cast<clang::VariableArrayType>(T)) {
+        QualType elemType = getNonConstType(GetNonConstValueType(T), S);
+        T = S.getASTContext().getVariableArrayType(
+            elemType, VAT->getSizeExpr(), VAT->getSizeModifier(),
+            VAT->getIndexTypeCVRQualifiers()
+                CLAD_COMPAT_CLANG21_StringLiteralParamsRange);
       }
       T = T.getNonReferenceType();
       bool isConstPtrType =
@@ -621,6 +907,14 @@ namespace clad {
                                  noLoc, noLoc)
               .get();
       return rvalueCastE;
+    }
+
+    Expr* BuildResultMember(Sema& S, Scope* Sc, Expr* Base,
+                            llvm::StringRef Name) {
+      MemberExpr* ME = BuildMemberExpr(S, Sc, Base, Name);
+      if (ME && ME->getMemberDecl()->getType()->isRValueReferenceType())
+        return BuildStaticCastToRValue(S, ME);
+      return ME;
     }
 
     bool IsRValue(const clang::Expr* E) {
@@ -736,6 +1030,25 @@ namespace clad {
       return TagRD && hasNonDifferentiableAttribute(TagRD);
     }
 
+    bool hasNoPrimalTapeAttribute(clang::Sema& S,
+                                  const clang::CXXRecordDecl* RD) {
+      if (!RD)
+        return false;
+      auto hasMarker = [](const CXXRecordDecl* Record) {
+        for (const auto* Attr : Record->specific_attrs<AnnotateAttr>())
+          if (Attr->getAnnotation() == "no_primal_tape")
+            return true;
+        return false;
+      };
+      if (hasMarker(RD))
+        return true;
+      QualType TagTy = GetCladTagOfType(
+          S, clad_compat::getRecordType(S.getASTContext(), RD));
+      S.isCompleteType(GetValidSLoc(S), TagTy);
+      const auto* TagRD = TagTy->getAsCXXRecordDecl();
+      return TagRD && hasMarker(TagRD);
+    }
+
     bool callOperatesOnNonDifferentiableType(clang::Sema& S,
                                              const clang::CallExpr* CE) {
       // Extract the type the call operates on -- the declaring class of a
@@ -783,6 +1096,11 @@ namespace clad {
         // Check if the function is non-differentiable
         if (auto FD = CE->getDirectCallee()) {
           if (hasNonDifferentiableAttribute(FD))
+            return true;
+          // Nothing runs after a call that does not return, such as the
+          // library's throw of an out-of-range error: there is nothing of it
+          // to differentiate.
+          if (FD->isNoReturn())
             return true;
         }
 
@@ -885,10 +1203,16 @@ namespace clad {
         auto OpKind = UO->getOpcode();
         if (OpKind == UO_Plus || OpKind == UO_Minus)
           return UsefulToStore(UO->getSubExpr());
-        return false;
+        return UO->isIncrementDecrementOp();
       }
       if (const auto* ASE = dyn_cast<ArraySubscriptExpr>(E))
         return UsefulToStore(ASE->getBase()) || UsefulToStore(ASE->getIdx());
+      // A conversion between scalars, such as `double(2)`, costs no more than
+      // its operand.
+      if (const auto* CE = dyn_cast<CastExpr>(E))
+        if (CE->getType()->isScalarType() &&
+            CE->getSubExpr()->getType()->isScalarType())
+          return UsefulToStore(CE->getSubExpr());
       return true;
     }
 
@@ -953,11 +1277,7 @@ namespace clad {
     bool IsMemoryDeallocationFunction(const clang::FunctionDecl* FD) {
       if (FD->getNameAsString() == "cudaFree")
         return true;
-#if CLANG_VERSION_MAJOR > 12
       return FD->getBuiltinID() == Builtin::ID::BIfree;
-#else
-      return FD->getNameAsString() == "free";
-#endif
     }
 
     bool isNonConstReferenceType(clang::QualType QT) {
@@ -965,8 +1285,217 @@ namespace clad {
              !QT.getNonReferenceType().isConstQualified();
     }
 
+    bool CanReturnOutputTangent(const clang::FunctionDecl* FD) {
+      if (!FD->getReturnType()->isVoidType())
+        return false;
+      const auto* MD = dyn_cast<clang::CXXMethodDecl>(FD);
+      return !MD || MD->isStatic();
+    }
+
+    void CollectOutputParams(
+        const clang::FunctionDecl* FD,
+        llvm::SmallVectorImpl<const clang::ParmVarDecl*>& outputParams) {
+      for (const clang::ParmVarDecl* PVD : FD->parameters()) {
+        clang::QualType T = PVD->getType();
+        if (!T->isLValueReferenceType() || !isNonConstReferenceType(T))
+          continue;
+        // Floating point, not isRealType: that is also true of an integer and
+        // of a complete unscoped enum, and neither is a tangent anyone asked
+        // for. Counting them costs twice. An enum is not differentiable, so no
+        // tangent is ever built for it and asking for one later finds nothing;
+        // and an `int&` a function writes its iteration count through would
+        // make an ordinary one-output function look like it has two. The
+        // traits side asks std::is_floating_point, and the two have to agree.
+        if (T.getNonReferenceType()->isRealFloatingType())
+          outputParams.push_back(PVD);
+      }
+    }
+
+    bool reachesNoOtherMemory(const ASTContext& C, QualType T) {
+      T = C.getBaseElementType(T);
+      if (T->isArithmeticType() || T->isEnumeralType())
+        return true;
+      const auto* RD = T->getAsCXXRecordDecl();
+      return RD && RD->hasDefinition() && !RD->getNumBases() &&
+             !RD->isUnion() && !RD->isPolymorphic() &&
+             llvm::all_of(RD->fields(), [&C](const FieldDecl* F) {
+               return reachesNoOtherMemory(C, F->getType());
+             });
+    }
+
+    bool hasElementAccessor(const CXXRecordDecl* RD) {
+      RD = RD->getDefinition();
+      return llvm::any_of(RD->methods(), [](const CXXMethodDecl* MD) {
+        return MD->getOverloadedOperator() == OO_Subscript && MD->isConst() &&
+               MD->getReturnType()->isLValueReferenceType();
+      });
+    }
+
+    bool isClassifiedContiguous(Sema& S, const CXXRecordDecl* RD) {
+      TemplateDecl* Check =
+          LookupTemplateDeclInCladNamespace(S, "contiguous_container_check");
+      ASTContext& C = S.getASTContext();
+      QualType T = InstantiateTemplate(
+          S, Check, {clad_compat::getRecordType(C, RD->getCanonicalDecl())});
+      // Completing the type instantiates the check.
+      const auto* Inst = S.isCompleteType(GetValidSLoc(S), T)
+                             ? T->getAsCXXRecordDecl()
+                             : nullptr;
+      DeclContext::lookup_result Found;
+      if (Inst)
+        Found = Inst->lookup(&C.Idents.get("value"));
+      const auto* VD =
+          Found.empty() ? nullptr : dyn_cast<VarDecl>(Found.front());
+      const APValue* V = VD ? VD->evaluateValue() : nullptr;
+      return V && V->isInt() && V->getInt().getBoolValue();
+    }
+
+    namespace {
+    /// Walks the body of a method that may be a pure element accessor. What
+    /// it reads to pick the element must be its own parameters and locals or
+    /// constants: an adjoint object's members hold no indices, and a global
+    /// may change before the reverse sweep calls the accessor again.
+    class ElementAccessorChecker
+        : public RecursiveASTVisitor<ElementAccessorChecker> {
+      const FunctionDecl* m_Def;
+      const ASTContext& m_Context;
+      /// The members the method returns, or whose elements it returns.
+      llvm::SmallPtrSet<const MemberExpr*, 2> m_Returned;
+
+      /// Whether \p E designates a member of the object, or an element of a
+      /// member array: `m_a[i]`, `this->m_a[i][j]`. Not `m_p[i]` for a
+      /// pointer m_p, which reaches memory outside the object.
+      bool designatesMember(const Expr* E) {
+        E = E->IgnoreParenImpCasts();
+        if (const auto* ASE = dyn_cast<ArraySubscriptExpr>(E)) {
+          const Expr* Base = ASE->getBase()->IgnoreParenImpCasts();
+          return Base->getType()->isArrayType() && designatesMember(Base);
+        }
+        const auto* ME = dyn_cast<MemberExpr>(E);
+        if (!ME || !isa<FieldDecl>(ME->getMemberDecl()) ||
+            !isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()))
+          return false;
+        m_Returned.insert(ME);
+        return true;
+      }
+
+      /// Whether \p E names a parameter or a non-static local of the method.
+      bool isOwnVar(const Expr* E) const {
+        const auto* DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+        const auto* VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+        return VD && VD->getDeclContext() == m_Def && VD->hasLocalStorage();
+      }
+
+      bool fail() { return Pure = false; }
+
+    public:
+      bool Pure = true;
+      bool Returns = false;
+      ElementAccessorChecker(const FunctionDecl* Def)
+          : m_Def(Def), m_Context(Def->getASTContext()) {}
+
+      // What computing an index and returning an element is written with.
+      // Anything else, a call or a construction among them, may have an
+      // effect.
+      bool VisitStmt(Stmt* S) {
+        return isa<CompoundStmt, DeclStmt, IfStmt, NullStmt, ReturnStmt,
+                   DeclRefExpr, MemberExpr, CXXThisExpr, ArraySubscriptExpr,
+                   IntegerLiteral, CharacterLiteral, CXXBoolLiteralExpr,
+                   ParenExpr, ImplicitCastExpr, CStyleCastExpr,
+                   CXXStaticCastExpr, CXXFunctionalCastExpr, UnaryOperator,
+                   BinaryOperator, ConditionalOperator, ConstantExpr,
+                   SubstNonTypeTemplateParmExpr, UnaryExprOrTypeTraitExpr>(S) ||
+               fail();
+      }
+      bool VisitUnaryOperator(UnaryOperator* UO) {
+        return !UO->isIncrementDecrementOp() || isOwnVar(UO->getSubExpr()) ||
+               fail();
+      }
+      bool VisitBinaryOperator(BinaryOperator* BO) {
+        return !BO->isAssignmentOp() || isOwnVar(BO->getLHS()) || fail();
+      }
+      // A return is visited before what it returns, so the members it
+      // returns are known when the walk reaches them.
+      bool VisitReturnStmt(ReturnStmt* RS) {
+        Returns = true;
+        return (RS->getRetValue() && designatesMember(RS->getRetValue())) ||
+               fail();
+      }
+      bool VisitMemberExpr(MemberExpr* ME) {
+        return m_Returned.contains(ME) || fail();
+      }
+      bool VisitDeclRefExpr(DeclRefExpr* DRE) {
+        const auto* VD = dyn_cast<VarDecl>(DRE->getDecl());
+        return !VD || isOwnVar(DRE) ||
+               VD->isUsableInConstantExpressions(m_Context) || fail();
+      }
+    };
+    } // namespace
+
+    bool isPureElementAccessor(const CXXMethodDecl* MD) {
+      // A conversion is named by its type, not chosen by arguments.
+      if (!MD || !MD->isInstance() || MD->isVirtual() || !MD->hasBody() ||
+          isa<CXXConversionDecl>(MD) ||
+          !MD->getReturnType()->isLValueReferenceType() ||
+          MD->getReturnType().getNonReferenceType()->isRecordType() ||
+          llvm::any_of(MD->parameters(), [](const ParmVarDecl* P) {
+            return !P->getType()->isIntegralOrEnumerationType();
+          }))
+        return false;
+      const FunctionDecl* Def = nullptr;
+      const Stmt* Body = MD->getBody(Def);
+      ElementAccessorChecker Check(Def);
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+      Check.TraverseStmt(const_cast<Stmt*>(Body));
+      return Check.Pure && Check.Returns;
+    }
+
+    const Expr* splitMethodCall(const CallExpr* CE,
+                                llvm::ArrayRef<const Expr*>& Args) {
+      Args = llvm::ArrayRef<const Expr*>(CE->getArgs(), CE->getNumArgs());
+      if (const auto* MCE = dyn_cast<CXXMemberCallExpr>(CE))
+        return MCE->getImplicitObjectArgument();
+      const auto* OCE = dyn_cast<CXXOperatorCallExpr>(CE);
+      if (!OCE || !isa_and_nonnull<CXXMethodDecl>(OCE->getDirectCallee()))
+        return nullptr;
+      Args = Args.drop_front();
+      return OCE->getArg(0);
+    }
+
+    bool isPureElementAccess(const Expr* E, const ASTContext& C) {
+      const auto* CE = dyn_cast<CallExpr>(E->IgnoreParens());
+      llvm::ArrayRef<const Expr*> Args;
+      const Expr* Obj = CE ? splitMethodCall(CE, Args) : nullptr;
+      if (!Obj)
+        return false;
+      const auto* MD = cast<CXXMethodDecl>(CE->getDirectCallee());
+      const auto* OCE = dyn_cast<CXXOperatorCallExpr>(CE);
+      bool Accessor = isPureElementAccessor(MD) ||
+                      (OCE && OCE->getOperator() == OO_Subscript &&
+                       MD->getReturnType()->isLValueReferenceType() &&
+                       hasElementAccessor(MD->getParent()));
+      auto HasSideEffects = [&C](const Expr* A) {
+        return A->HasSideEffects(C);
+      };
+      return Accessor && !HasSideEffects(Obj) &&
+             llvm::none_of(Args, HasSideEffects);
+    }
+
     bool isCopyable(const clang::CXXRecordDecl* RD) {
       if (RD->defaultedCopyConstructorIsDeleted())
+        return false;
+      // Not copyable if every declared copy ctor is deleted or non-public.
+      // (A type may still be copyable if it has another public copy ctor.)
+      bool sawCopyCtor = false;
+      bool hasUsableCopyCtor = false;
+      for (const clang::CXXConstructorDecl* Ctor : RD->ctors()) {
+        if (!Ctor->isCopyConstructor())
+          continue;
+        sawCopyCtor = true;
+        if (!Ctor->isDeleted() && Ctor->getAccess() == clang::AS_public)
+          hasUsableCopyCtor = true;
+      }
+      if (sawCopyCtor && !hasUsableCopyCtor)
         return false;
       if (RD->hasUserDeclaredCopyConstructor()) {
         std::string qualifiedName = RD->getQualifiedNameAsString();
@@ -979,16 +1508,16 @@ namespace clad {
     }
 
     NamespaceDecl* GetCladNamespace(Sema& S) {
-      static NamespaceDecl* Result = nullptr;
-      if (Result)
-        return Result;
       DeclarationName CladName = &S.getASTContext().Idents.get("clad");
       LookupResult CladR(S, CladName, noLoc, Sema::LookupNamespaceName,
                          CLAD_COMPAT_Sema_ForVisibleRedeclaration);
       S.LookupQualifiedName(CladR, S.getASTContext().getTranslationUnitDecl());
       assert(!CladR.empty() && "cannot find clad namespace");
-      Result = cast<NamespaceDecl>(CladR.getFoundDecl());
-      return Result;
+      return cast<NamespaceDecl>(CladR.getFoundDecl());
+    }
+
+    LookupResult tryLookupCladMethod(Sema& S, llvm::StringRef name) {
+      return LookupQualifiedName(name, S, GetCladNamespace(S));
     }
 
     Expr* getZeroInit(QualType T, Sema& S) {
@@ -1031,9 +1560,6 @@ namespace clad {
     }
 
     clang::QualType GetRestoreTrackerType(clang::Sema& S) {
-      static QualType T;
-      if (!T.isNull())
-        return T;
       NamespaceDecl* CladNS = GetCladNamespace(S);
       CXXScopeSpec CSS;
       CSS.Extend(S.getASTContext(), CladNS, noLoc, noLoc);
@@ -1047,7 +1573,7 @@ namespace clad {
       // This will instantiate restore_tracker<T> type and return it.
       auto* RD = cast<RecordDecl>(TrackerR.getFoundDecl());
       ASTContext& C = S.getASTContext();
-      T = clad_compat::getRecordType(C, RD);
+      QualType T = clad_compat::getRecordType(C, RD);
       // Get clad namespace and its identifier clad::.
       clad_compat::NestedNameSpecifierTy NS = CSS.getScopeRep();
 
@@ -1126,8 +1652,7 @@ namespace clad {
 
           // Instantiation with the required signature succeeded.
           if (TDK == clad_compat::CLAD_COMPAT_TemplateSuccess)
-            return S.BuildDeclarationNameExpr(SS, Overloads, /*ADL=*/false)
-                .get();
+            return BuildDeclarationNameExpr(S, SS, Overloads);
 
           FailedCandidates.addCandidate().set(
               I.getPair(), FTD->getTemplatedDecl(),
@@ -1137,15 +1662,14 @@ namespace clad {
           // deduction successful because of the auto return type.
           if (Specialization && !Specialization->isTemplated() &&
               Specialization->getReturnType()->isUndeducedAutoType())
-            return S.BuildDeclarationNameExpr(SS, Overloads, /*ADL=*/false)
-                .get();
+            return BuildDeclarationNameExpr(S, SS, Overloads);
         }
         auto* FD = dyn_cast<FunctionDecl>(candidate);
         if (!FD)
           continue;
         // Overload is just a FunctionDecl, check if the signature matches.
         if (MatchFunctionTypeWithQualifiedParams(S, FnTy, FD->getType()))
-          return S.BuildDeclarationNameExpr(SS, Overloads, /*ADL=*/false).get();
+          return BuildDeclarationNameExpr(S, SS, Overloads);
       }
       return nullptr;
     }
@@ -1177,6 +1701,42 @@ namespace clad {
       }
     }
 
+    static bool holdsFloatingData(QualType T);
+
+    bool returnsAdjoint(QualType T) {
+      if (T->isPointerType())
+        return true;
+      // A reference to a real refers to storage the adjoint of which the
+      // caller writes, const or not, lvalue or rvalue. So does a reference to
+      // a class that holds reals, such as the element `const T&
+      // operator[](size_t) const` returns.
+      if (T->isReferenceType() && holdsFloatingData(T.getNonReferenceType()))
+        return true;
+      // So does a class of such references, as the pushforward of a function
+      // returning one is.
+      if (const auto* RD = T->getAsCXXRecordDecl())
+        if (RD->hasDefinition() && !RD->field_empty() &&
+            llvm::all_of(RD->fields(), [](const FieldDecl* F) {
+              QualType FT = F->getType();
+              return FT->isReferenceType() &&
+                     FT.getNonReferenceType()->isRealFloatingType();
+            }))
+          return true;
+      return isMemoryType(T);
+    }
+
+    bool isValueInitializable(Sema& S, QualType T) {
+      T = T.getNonReferenceType();
+      if (T->isIncompleteType())
+        return false;
+      // Only ask: an InitializationSequence diagnoses nothing until performed.
+      SourceLocation Loc = noLoc;
+      InitializedEntity Entity = InitializedEntity::InitializeTemporary(T);
+      InitializationKind Kind = InitializationKind::CreateValue(Loc, Loc, Loc);
+      InitializationSequence Seq(S, Entity, Kind, {});
+      return !Seq.Failed();
+    }
+
     bool isMemoryType(QualType T) {
       T = T.getCanonicalType();
       if (T->isReferenceType())
@@ -1198,6 +1758,24 @@ namespace clad {
         return false;
       }
       return false;
+    }
+
+    FunctionDecl* LookupCladZeroLike(Sema& S, Expr* value) {
+      LookupResult R = tryLookupCladMethod(S, "zero_like");
+      CXXScopeSpec CSS;
+      Expr* lookup = BuildDeclarationNameExpr(S, CSS, R);
+      llvm::SmallVector<Expr*, 1> args{value};
+      FunctionDecl* FD = ResolveOverload(S, lookup, args);
+      // A function template's deduced return type may still need instantiation.
+      if (FD && FD->getReturnType()->isUndeducedType() &&
+          S.DeduceReturnType(FD, value->getExprLoc(), /*Diagnose=*/false))
+        return nullptr;
+      // An implicit conversion can make an unrelated zero_like overload
+      // viable. Adjoint construction requires a new value of the primal type.
+      if (!FD || !clad_compat::hasSameUnqualifiedType(
+                     S.Context, FD->getReturnType(), value->getType()))
+        return nullptr;
+      return FD;
     }
 
     bool shouldUseRestoreTracker(const FunctionDecl* FD) {
@@ -1228,16 +1806,27 @@ namespace clad {
     }
 
     bool designatesLocallyOwnedStorage(const clang::Expr* E,
-                                       bool asPointerValue) {
+                                       bool asPointerValue,
+                                       bool followLocalReferences) {
       bool peeled = asPointerValue;
       if (asPointerValue) {
         // `&lvalue` passed as a pointer designates that lvalue directly.
         const auto* UO =
             dyn_cast<clang::UnaryOperator>(E->IgnoreParenImpCasts());
         if (UO && UO->getOpcode() == clang::UO_AddrOf)
-          return designatesLocallyOwnedStorage(UO->getSubExpr());
+          return designatesLocallyOwnedStorage(UO->getSubExpr(),
+                                               /*asPointerValue=*/false,
+                                               followLocalReferences);
       }
       while (true) {
+        E = E->IgnoreParens();
+        // A pointer loaded from anything but a variable of its own, such as
+        // `ptrs[0]` or `h.p`, may point anywhere.
+        if (const auto* ICE = dyn_cast<clang::ImplicitCastExpr>(E))
+          if (ICE->getCastKind() == clang::CK_LValueToRValue &&
+              ICE->getType()->isPointerType() &&
+              !isa<clang::DeclRefExpr>(ICE->getSubExpr()->IgnoreParens()))
+            return false;
         E = E->IgnoreParenImpCasts();
         if (const auto* UO = dyn_cast<clang::UnaryOperator>(E)) {
           peeled |= UO->getOpcode() == clang::UO_Deref;
@@ -1254,6 +1843,9 @@ namespace clad {
           peeled = true;
           E = MCE->getImplicitObjectArgument();
         } else if (const auto* ME = dyn_cast<clang::MemberExpr>(E)) {
+          // A reference member, such as `h.r`, may be bound anywhere.
+          if (ME->getMemberDecl()->getType()->isReferenceType())
+            return false;
           peeled |= ME->isArrow();
           E = ME->getBase();
         } else {
@@ -1262,6 +1854,15 @@ namespace clad {
       }
       const auto* DRE = dyn_cast<clang::DeclRefExpr>(E);
       const auto* VD = DRE ? dyn_cast<clang::VarDecl>(DRE->getDecl()) : nullptr;
+      // A local reference (not a parameter) designates whatever its
+      // initializer does: `int& r = i;` names i's storage. What was peeled
+      // off the reference applies to the initializer.
+      if (followLocalReferences && VD && VD->getType()->isReferenceType() &&
+          VD->hasLocalStorage() && !isa<clang::ParmVarDecl>(VD) &&
+          VD->getInit())
+        return designatesLocallyOwnedStorage(VD->getInit(),
+                                             /*asPointerValue=*/peeled,
+                                             followLocalReferences);
       if (!VD || !VD->hasLocalStorage() || VD->getType()->isReferenceType())
         return false;
       // The variable's own slot (no indirection peeled) always has automatic
@@ -1275,6 +1876,21 @@ namespace clad {
       if (!peeled)
         return true;
       return !VD->getType()->isPointerType();
+    }
+
+    bool allocatesIntoRecordParam(const FunctionDecl* FD) {
+      for (const ParmVarDecl* PVD : FD->parameters()) {
+        QualType T = PVD->getType().getCanonicalType();
+        if (T->isPointerType() || T->isReferenceType()) {
+          QualType pointee = T->isPointerType() ? T->getPointeeType()
+                                                : T.getNonReferenceType();
+          if (pointee.isConstQualified())
+            continue;
+          if (pointee->getAs<RecordType>() && isMemoryType(pointee))
+            return true;
+        }
+      }
+      return false;
     }
 
     bool hasMemoryTypeParams(const FunctionDecl* FD) {
@@ -1301,19 +1917,235 @@ namespace clad {
     }
 
     QualType GetCladMatrixOfType(Sema& S, clang::QualType T) {
-      static TemplateDecl* matrixDecl = nullptr;
-      if (!matrixDecl)
-        matrixDecl =
-            utils::LookupTemplateDeclInCladNamespace(S,
-                                                     /*ClassName=*/"matrix");
+      TemplateDecl* matrixDecl =
+          utils::LookupTemplateDeclInCladNamespace(S, /*ClassName=*/"matrix");
       return InstantiateTemplate(S, matrixDecl, {T});
     }
 
     QualType GetCladArrayOfType(Sema& S, clang::QualType T) {
-      static TemplateDecl* arrayDecl = nullptr;
-      if (!arrayDecl)
-        arrayDecl = LookupTemplateDeclInCladNamespace(S, /*ClassName=*/"array");
+      TemplateDecl* arrayDecl =
+          LookupTemplateDeclInCladNamespace(S, /*ClassName=*/"array");
       return utils::InstantiateTemplate(S, arrayDecl, {T});
+    }
+
+    // Whether T holds floating-point data, directly, in an array, or in a
+    // field or base.
+    static bool holdsFloatingData(QualType T) {
+      T = T.getCanonicalType();
+      if (const Type* Elem = T->getBaseElementTypeUnsafe())
+        T = QualType(Elem, 0);
+      if (T->isRealFloatingType() || T->isAnyComplexType())
+        return true;
+      const auto* RD = T->getAsCXXRecordDecl();
+      if (!RD || !RD->hasDefinition())
+        return false;
+      for (const FieldDecl* FD : RD->fields())
+        if (holdsFloatingData(FD->getType()))
+          return true;
+      for (const CXXBaseSpecifier& B : RD->bases())
+        if (holdsFloatingData(B.getType()))
+          return true;
+      return false;
+    }
+
+    static bool OnlyCountsWith(const CXXConstructorDecl* Ctor, unsigned Idx,
+                               unsigned Depth);
+
+    /// Whether \p E is the parameter \p P itself, as it is converted.
+    static bool IsParamRef(const Expr* E, const ParmVarDecl* P) {
+      const auto* DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+      return DRE && DRE->getDecl() == P;
+    }
+
+    /// Whether every use of \p P in \p S is a comparison, or an argument of
+    /// a constructor that only counts with it.
+    static bool UsedOnlyToCount(const Stmt* S, const ParmVarDecl* P,
+                                unsigned Depth) {
+      if (!S)
+        return true;
+      if (const auto* CCE = dyn_cast<CXXConstructExpr>(S)) {
+        for (unsigned I = 0, N = CCE->getNumArgs(); I < N; ++I) {
+          const Expr* Arg = CCE->getArg(I);
+          if (IsParamRef(Arg, P)) {
+            if (!OnlyCountsWith(CCE->getConstructor(), I, Depth + 1))
+              return false;
+          } else if (!UsedOnlyToCount(Arg, P, Depth)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (const auto* BO = dyn_cast<BinaryOperator>(S))
+        if (BO->isComparisonOp())
+          return (IsParamRef(BO->getLHS(), P) ||
+                  UsedOnlyToCount(BO->getLHS(), P, Depth)) &&
+                 (IsParamRef(BO->getRHS(), P) ||
+                  UsedOnlyToCount(BO->getRHS(), P, Depth));
+      if (const auto* DRE = dyn_cast<DeclRefExpr>(S))
+        return DRE->getDecl() != P;
+      return llvm::all_of(S->children(), [&](const Stmt* Child) {
+        return UsedOnlyToCount(Child, P, Depth);
+      });
+    }
+
+    static bool OnlyCountsWith(const CXXConstructorDecl* Ctor, unsigned Idx,
+                               unsigned Depth) {
+      const FunctionDecl* Def = nullptr;
+      if (Depth > 8 || Idx >= Ctor->getNumParams() || !Ctor->hasBody(Def))
+        return false;
+      const auto* CD = cast<CXXConstructorDecl>(Def);
+      const ParmVarDecl* P = CD->getParamDecl(Idx);
+      for (const CXXCtorInitializer* Init : CD->inits()) {
+        const Expr* E = Init->getInit();
+        const FieldDecl* F = Init->getAnyMember();
+        if (F && F->getType()->isIntegralOrEnumerationType() &&
+            IsParamRef(E, P))
+          continue;
+        if (!UsedOnlyToCount(E, P, Depth))
+          return false;
+      }
+      return UsedOnlyToCount(CD->getBody(), P, Depth);
+    }
+
+    bool OnlyCountsWith(const CXXConstructorDecl* Ctor, unsigned Idx) {
+      return OnlyCountsWith(Ctor, Idx, /*Depth=*/0);
+    }
+
+    bool HoldsNoFloatingPoint(QualType T) {
+      T = T.getNonReferenceType().getCanonicalType();
+      while (const ArrayType* AT = T->getAsArrayTypeUnsafe())
+        T = AT->getElementType().getCanonicalType();
+      if (T->isIntegralOrEnumerationType())
+        return true;
+      const auto* RD = T->getAsCXXRecordDecl();
+      if (!RD || !RD->hasDefinition() || RD->isLambda())
+        return false;
+      for (const CXXBaseSpecifier& B : RD->bases())
+        if (!HoldsNoFloatingPoint(B.getType()))
+          return false;
+      return llvm::all_of(RD->fields(), [](const FieldDecl* F) {
+        return HoldsNoFloatingPoint(F->getType());
+      });
+    }
+
+    const LambdaExpr* GetCallbackLambda(const CallExpr* CE) {
+      const FunctionDecl* FD = CE->getDirectCallee();
+      if (!FD || isa<CXXMethodDecl>(FD) || !FD->getPrimaryTemplate() ||
+          !FD->getReturnType()->isVoidType())
+        return nullptr;
+      const LambdaExpr* Found = nullptr;
+      for (const Expr* Arg : CE->arguments()) {
+        if (const LambdaExpr* LE = GetLambdaArg(Arg)) {
+          if (Found)
+            return nullptr;
+          Found = LE;
+        } else if (!HoldsNoFloatingPoint(Arg->getType())) {
+          return nullptr;
+        }
+      }
+      return Found;
+    }
+
+    const LambdaExpr* GetLambdaArg(const Expr* Arg) {
+      const Expr* E = Arg->IgnoreImplicit();
+      // A closure taken by value is copied from the temporary before C++17.
+      if (const auto* CCE = dyn_cast<CXXConstructExpr>(E))
+        if (CCE->getNumArgs() == 1)
+          E = CCE->getArg(0)->IgnoreImplicit();
+      return dyn_cast<LambdaExpr>(E);
+    }
+
+    bool HasControlFlow(const Stmt* S) {
+      if (isa<IfStmt, ForStmt, WhileStmt, DoStmt, SwitchStmt, CXXForRangeStmt,
+              GotoStmt, IndirectGotoStmt, BreakStmt, ContinueStmt, ReturnStmt,
+              CXXTryStmt>(S))
+        return true;
+      if (const auto* CE = dyn_cast<CallExpr>(S))
+        if (GetCallbackLambda(CE))
+          return true;
+      // A child may be absent, an omitted part of the statement.
+      return llvm::any_of(S->children(), [](const Stmt* Child) {
+        return Child && HasControlFlow(Child);
+      });
+    }
+
+    QualType GetByteCopiedFloatingType(const CallExpr* CE) {
+      const FunctionDecl* FD = CE ? CE->getDirectCallee() : nullptr;
+      if (!FD || CE->getNumArgs() < 2)
+        return {};
+      switch (FD->getBuiltinID()) {
+      case Builtin::BImemcpy:
+      case Builtin::BI__builtin_memcpy:
+      case Builtin::BImemmove:
+      case Builtin::BI__builtin_memmove:
+        break;
+      default:
+        return {};
+      }
+      // The destination, then the source, as written, before either decayed
+      // or converted to `void*`.
+      for (unsigned i = 0; i < 2; ++i) {
+        QualType T = CE->getArg(i)->IgnoreParenImpCasts()->getType();
+        if (T->isPointerType())
+          T = T->getPointeeType();
+        if (holdsFloatingData(T))
+          return T;
+      }
+      return {};
+    }
+
+    CallExpr* BuildTypedByteCopy(Sema& S, const CallExpr* CE) {
+      if (GetByteCopiedFloatingType(CE).isNull())
+        return nullptr;
+      ASTContext& C = S.getASTContext();
+      // The argument as written, before its conversion to `void*`, and the
+      // type of its elements. A defaulted assignment copies an array member
+      // through a pointer to the array; copy the array's elements.
+      auto typedArg = [&](const Expr* E, QualType& elem) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+        auto* arg = const_cast<Expr*>(E->IgnoreParenImpCasts());
+        QualType T = arg->getType();
+        if (T->isPointerType())
+          T = T->getPointeeType();
+        else if (const ArrayType* AT = C.getAsArrayType(T))
+          T = AT->getElementType();
+        if (C.getAsArrayType(T)) {
+          T = C.getBaseElementType(T);
+          // Unqualified, so that the adjoint the cast is cloned onto, which is
+          // never const, converts as well.
+          TypeSourceInfo* TSI = C.getTrivialTypeSourceInfo(
+              C.getPointerType(T.getUnqualifiedType()));
+          arg = S.BuildCStyleCastExpr(noLoc, TSI, noLoc, arg).get();
+        }
+        elem = T.getCanonicalType().getUnqualifiedType();
+        return arg;
+      };
+      QualType dstElem;
+      QualType srcElem;
+      Expr* dst = typedArg(CE->getArg(0), dstElem);
+      Expr* src = typedArg(CE->getArg(1), srcElem);
+      if (!dstElem->isRealFloatingType() || dstElem != srcElem)
+        return nullptr;
+
+      NamespaceDecl* CladNS = GetCladNamespace(S);
+      CXXScopeSpec SS;
+      SS.Extend(C, CladNS, noLoc, noLoc);
+      LookupResult R(S, &C.Idents.get("byte_copy"), noLoc,
+                     Sema::LookupOrdinaryName);
+      S.LookupQualifiedName(R, CladNS);
+      // T is deduced from the destination and the source, which hold it.
+      Expr* Callee = BuildDeclarationNameExpr(S, SS, R);
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+      auto* size = const_cast<Expr*>(CE->getArg(2));
+      llvm::SmallVector<Expr*, 3> args{dst, src, size};
+      auto* call = cast_or_null<CallExpr>(
+          S.ActOnCallExpr(/*Scope=*/nullptr, Callee, noLoc, args, noLoc).get());
+      // Clad may build the call after Sema instantiated what the translation
+      // unit uses, and differentiates byte_copy from its body.
+      if (FunctionDecl* FD = call ? call->getDirectCallee() : nullptr)
+        if (!FD->isDefined())
+          S.InstantiateFunctionDefinition(noLoc, FD, /*Recursive=*/true);
+      return call;
     }
 
     bool IsDifferentiableType(QualType T) {
@@ -1355,10 +2187,8 @@ namespace clad {
     }
 
     QualType GetCladArrayRefOfType(Sema& S, QualType T) {
-      static TemplateDecl* arrayRefDecl = nullptr;
-      if (!arrayRefDecl)
-        arrayRefDecl = utils::LookupTemplateDeclInCladNamespace(
-            S, /*ClassName=*/"array_ref");
+      TemplateDecl* arrayRefDecl = utils::LookupTemplateDeclInCladNamespace(
+          S, /*ClassName=*/"array_ref");
       return utils::InstantiateTemplate(S, arrayRefDecl, {T});
     }
 
@@ -1424,8 +2254,27 @@ namespace clad {
                       bool forCustomDerv, bool shouldUseRestoreTracker,
                       bool isForErrorEstimation) {
       ASTContext& C = S.getASTContext();
-      if (mode == DiffMode::forward)
+      if (mode == DiffMode::forward) {
+        // A function returning void leaves its result in a parameter, and the
+        // tangent of that parameter is the only thing its derivative has to
+        // give back. Returning it is what keeps the derivative reachable: the
+        // signature is otherwise the primal's, so the tangent would be a local
+        // the caller cannot read. More than one such parameter is left to the
+        // caller of this function to diagnose -- there is no way to choose.
+        if (utils::CanReturnOutputTangent(FD)) {
+          llvm::SmallVector<const clang::ParmVarDecl*, 2> outputParams;
+          utils::CollectOutputParams(FD, outputParams);
+          // getAs looks through the sugar an attributed function type adds.
+          const auto* FnProtoTy = FD->getType()->getAs<FunctionProtoType>();
+          if (outputParams.size() == 1 && FnProtoTy) {
+            QualType dRetTy = utils::getNonConstType(
+                outputParams.front()->getType().getNonReferenceType(), S);
+            return C.getFunctionType(dRetTy, FnProtoTy->getParamTypes(),
+                                     FnProtoTy->getExtProtoInfo());
+          }
+        }
         return FD->getType();
+      }
 
       QualType FnTy = FD->getType();
 
@@ -1449,7 +2298,7 @@ namespace clad {
         for (QualType& T : FnTypes)
           T = utils::replaceStdInitListWithCladArray(S, T);
 
-      QualType oRetTy = FD->getReturnType();
+      QualType oRetTy = GetSignatureReturnType(S, FD);
       if (const auto* CD = dyn_cast<CXXConstructorDecl>(FD))
         oRetTy = CD->getThisType()->getPointeeType();
       QualType dRetTy = C.VoidTy;
@@ -1457,11 +2306,16 @@ namespace clad {
                         mode == DiffMode::pullback ||
                         mode == DiffMode::vector_forward_mode;
       if (mode == DiffMode::reverse_mode_forward_pass) {
-        if (isMemoryType(oRetTy) || isa<CXXConstructorDecl>(FD)) {
+        if (returnsAdjoint(oRetTy) || isa<CXXConstructorDecl>(FD)) {
           TemplateDecl* valAndAdjointTempDecl =
               utils::LookupTemplateDeclInCladNamespace(S, "ValueAndAdjoint");
+          // The adjoint of an rvalue reference is one too, into the adjoint
+          // of what the value refers to, as for an lvalue reference.
+          QualType AdjointTy = getNonConstType(oRetTy, S);
+          if (oRetTy->isRValueReferenceType())
+            AdjointTy = C.getRValueReferenceType(AdjointTy);
           dRetTy = utils::InstantiateTemplate(S, valAndAdjointTempDecl,
-                                              {oRetTy, oRetTy});
+                                              {oRetTy, AdjointTy});
         } else {
           dRetTy = oRetTy;
         }
@@ -1489,6 +2343,16 @@ namespace clad {
         }
       }
 
+      // The reference to a const real, or to a const class that holds reals,
+      // a reverse_forw returns may refer into a const parameter or object; its
+      // adjoint refers into the adjoint of that parameter or object, which it
+      // must be able to write through, as a pullback does through its pointer.
+      QualType Referee = oRetTy.getNonReferenceType();
+      bool AdjointRefersIntoArg = mode == DiffMode::reverse_mode_forward_pass &&
+                                  oRetTy->isReferenceType() &&
+                                  Referee.isConstQualified() &&
+                                  holdsFloatingData(Referee);
+
       QualType thisTy;
       if (const auto* MD = dyn_cast<CXXMethodDecl>(FD)) {
         const CXXRecordDecl* RD = MD->getParent();
@@ -1496,6 +2360,9 @@ namespace clad {
             !isa<CXXConstructorDecl>(MD)) {
           thisTy = MD->getThisType();
           QualType dthisTy = utils::GetParameterDerivativeType(S, mode, thisTy);
+          if (AdjointRefersIntoArg)
+            dthisTy =
+                C.getPointerType(getNonConstType(dthisTy->getPointeeType(), S));
           FnTypes.push_back(dthisTy);
           if (MD->isConst()) {
             QualType constObjTy = C.getConstType(thisTy->getPointeeType());
@@ -1526,12 +2393,30 @@ namespace clad {
           // DiffInputVarInfo to check if this is a variable we differentiate
           // wrt.
           for (const ValueDecl* param : diffParams)
-            if (param == FD->getParamDecl(i))
+            if (utils::IsSameParam(param, FD->getParamDecl(i)))
               FnTypes.push_back(
                   utils::GetParameterDerivativeType(S, mode, PVDTy));
         } else if (mode == DiffMode::reverse_mode_forward_pass ||
-                   utils::IsDifferentiableType(PVDTy))
-          FnTypes.push_back(utils::GetParameterDerivativeType(S, mode, PVDTy));
+                   utils::IsDifferentiableType(PVDTy)) {
+          QualType dPVDTy = utils::GetParameterDerivativeType(S, mode, PVDTy);
+          if (AdjointRefersIntoArg && dPVDTy->isReferenceType() &&
+              dPVDTy.getNonReferenceType().isConstQualified()) {
+            QualType NonConst = dPVDTy.getNonReferenceType();
+            NonConst.removeLocalConst();
+            dPVDTy = dPVDTy->isLValueReferenceType()
+                         ? C.getLValueReferenceType(NonConst)
+                         : C.getRValueReferenceType(NonConst);
+          }
+          FnTypes.push_back(dPVDTy);
+        }
+      }
+
+      // First, as a constructor's clad::Tag is; after the object, when it is
+      // a parameter.
+      if (TakesTemplateTags(mode)) {
+        llvm::SmallVector<QualType, 2> Tags;
+        GetTemplateTagTypes(S, FD, Tags);
+        FnTypes.insert(FnTypes.begin(), Tags.begin(), Tags.end());
       }
 
       if (forCustomDerv && !thisTy.isNull()) {
@@ -1559,10 +2444,12 @@ namespace clad {
     }
 
     QualType GetCladTagOfType(Sema& S, QualType T) {
-      static clang::TemplateDecl* CladTag = nullptr;
-      if (!CladTag)
-        CladTag = utils::LookupTemplateDeclInCladNamespace(S, "Tag");
-      return utils::InstantiateTemplate(S, CladTag, {T});
+      clang::TemplateDecl* CladTag =
+          utils::LookupTemplateDeclInCladNamespace(S, "Tag");
+      // Fully qualify the type, as for the variables clad declares: the tag
+      // may be used outside the scope that declares the type.
+      return utils::InstantiateTemplate(S, CladTag,
+                                        {utils::makeTypeReadable(S, T)});
     }
 
     Expr* BuildDefaultConstructExpr(Sema& S, QualType T) {
@@ -1579,14 +2466,256 @@ namespace clad {
       return BuildDefaultConstructExpr(S, utils::GetCladTagOfType(S, T));
     }
 
-    bool canUsePushforwardInRevMode(const FunctionDecl* FD) {
-      return FD->getNumParams() == 1 && utils::IsRealFunction(FD);
+    bool TakesTemplateTags(DiffMode Mode) {
+      return Mode == DiffMode::pushforward || Mode == DiffMode::pullback ||
+             Mode == DiffMode::vector_pushforward ||
+             Mode == DiffMode::reverse_mode_forward_pass;
     }
 
-    QualType makeTypeReadable(Sema& S, QualType Ty) {
+    ParmVarDecl* GetSelfParam(FunctionDecl* Derivative,
+                              const FunctionDecl* Primal) {
+      // Decide from the derivative itself rather than from the request: this
+      // runs for every statement clad copies and must stay cheap. A
+      // derivative of a member function that is not a member takes `self`.
+      const auto* MD = dyn_cast<CXXMethodDecl>(Primal);
+      if (!MD || !MD->isInstance() || isa<CXXConstructorDecl>(MD) ||
+          isa<CXXMethodDecl>(Derivative) || Derivative->param_empty())
+        return nullptr;
+      return Derivative->getParamDecl(0);
+    }
+
+    /// Whether argument \p I of \p Args is what the default argument of its
+    /// parameter in \p FTD gives, the arguments before it as they are.
+    static bool IsDefaultArgument(Sema& S, const FunctionTemplateDecl* FTD,
+                                  unsigned I,
+                                  llvm::ArrayRef<TemplateArgument> Args) {
+      // A default that does not substitute was not what the call used.
+      Sema::SFINAETrap Trap(S);
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+      auto* TD = const_cast<FunctionTemplateDecl*>(FTD);
+      TemplateArgument Default =
+          clad_compat::SubstDefaultTemplateArgument(
+              S, TD, TD->getTemplateParameters()->getParam(I),
+              Args.take_front(I))
+              .getArgument();
+      const TemplateArgument& Arg = Args[I];
+      if (Trap.hasErrorOccurred() || Default.isNull())
+        return false;
       ASTContext& C = S.getASTContext();
-      QualType retTy =
-          TypeName::getFullyQualifiedType(Ty, C, /*WithGlobalNsPrefix=*/false);
+      if (Default.getKind() == TemplateArgument::Type)
+        return Arg.getKind() == TemplateArgument::Type &&
+               C.hasSameType(Default.getAsType(), Arg.getAsType());
+      if (Default.getKind() == TemplateArgument::Expression &&
+          Arg.getKind() == TemplateArgument::Integral) {
+        Expr::EvalResult R;
+        return Default.getAsExpr()->EvaluateAsInt(R, C) &&
+               llvm::APSInt::isSameValue(R.Val.getInt(), Arg.getAsIntegral());
+      }
+      return Default.structurallyEquals(Arg);
+    }
+
+    /// Whether \p Args, read back as the arguments of a call to the template of
+    /// \p FD, deduce its template arguments at all: the parameters of the type
+    /// of one template parameter, or of a pointer to it, take it from their
+    /// arguments as written, without the conversions Sema added, which must
+    /// agree, as 1 and x in `maxOf<double>(1, x)` do not. An argument that
+    /// deduces another specialization on its own, as 1 for a `T d_y`, still
+    /// compiles and is left as it is. A forwarding reference or a pack
+    /// deduces what it was given.
+    static bool ArgumentsDeduceSpecialization(const FunctionDecl* FD,
+                                              llvm::ArrayRef<Expr*> Args) {
+      const FunctionDecl* Pattern =
+          FD->getPrimaryTemplate()->getTemplatedDecl();
+      const TemplateArgumentList* TAL = FD->getTemplateSpecializationArgs();
+      unsigned N = std::min<unsigned>(Pattern->getNumParams(), Args.size());
+      llvm::SmallVector<QualType, 4> Seen(TAL->size());
+      for (unsigned I = 0; I < N; ++I) {
+        QualType PT = Pattern->getParamDecl(I)->getType();
+        // A braced list deduces nothing ([temp.deduct.call]/1).
+        if (PT->isRValueReferenceType() ||
+            isa<InitListExpr>(Args[I]->IgnoreImplicit()))
+          continue;
+        QualType ArgT = Args[I]->IgnoreImpCasts()->getType();
+        // A `T*` takes T from the pointee of its argument, as for `&_r1`.
+        PT = PT.getNonReferenceType();
+        while (PT->isPointerType() && ArgT->isPointerType()) {
+          PT = PT->getPointeeType();
+          ArgT = ArgT->getPointeeType();
+        }
+        const auto* TTP = PT->getAs<TemplateTypeParmType>();
+        if (!TTP || TTP->getDepth() != 0 || TTP->isParameterPack() ||
+            TTP->getIndex() >= TAL->size())
+          continue;
+        const TemplateArgument& TA = TAL->get(TTP->getIndex());
+        if (TA.getKind() != TemplateArgument::Type || ArgT->isArrayType() ||
+            ArgT->isFunctionType())
+          continue;
+        QualType& First = Seen[TTP->getIndex()];
+        if (First.isNull())
+          First = ArgT;
+        else if (First.getCanonicalType().getUnqualifiedType() !=
+                 ArgT.getCanonicalType().getUnqualifiedType())
+          return false;
+      }
+      return true;
+    }
+
+    llvm::ArrayRef<TemplateArgument>
+    GetWrittenTemplateArgs(Sema& S, const FunctionDecl* FD,
+                           llvm::ArrayRef<Expr*> CallArgs) {
+      const FunctionTemplateDecl* FTD = FD->getPrimaryTemplate();
+      if (!FTD || FD->isOverloadedOperator() || isa<CXXConversionDecl>(FD))
+        return {};
+      llvm::ArrayRef<TemplateArgument> All =
+          FD->getTemplateSpecializationArgs()->asArray();
+      llvm::SmallBitVector Deduced;
+      if (ArgumentsDeduceSpecialization(FD, CallArgs))
+        Sema::MarkDeducedTemplateParameters(S.getASTContext(), FTD, Deduced);
+      Deduced.resize(All.size());
+      unsigned N = All.size();
+      while (N && (Deduced[N - 1] || IsDefaultArgument(S, FTD, N - 1, All)))
+        --N;
+      return All.take_front(N);
+    }
+
+    void AddTemplateArgs(Sema& S, llvm::ArrayRef<TemplateArgument> Args,
+                         TemplateArgumentListInfo& TALI) {
+      SourceLocation Loc = TALI.getLAngleLoc();
+      for (const TemplateArgument& TA : Args)
+        for (const TemplateArgument& Elt :
+             TA.getKind() == TemplateArgument::Pack
+                 ? TA.pack_elements()
+                 : llvm::ArrayRef<TemplateArgument>(TA))
+          TALI.addArgument(S.getTrivialTemplateArgumentLoc(
+              Elt, Elt.getNonTypeTemplateArgumentType(), Loc));
+    }
+
+    /// std::integral_constant\<T, V\> for the value \p Arg.
+    static QualType
+    GetIntegralConstantType(Sema& S, const TemplateArgument& Arg, QualType T) {
+      ASTContext& C = S.getASTContext();
+      NamespaceDecl* Std = S.getStdNamespace();
+      if (!Std)
+        return {};
+      LookupResult R(S, &C.Idents.get("integral_constant"), noLoc,
+                     Sema::LookupOrdinaryName);
+      S.LookupQualifiedName(R, Std);
+      auto* TD = R.getAsSingle<ClassTemplateDecl>();
+      if (!TD)
+        return {};
+      SourceLocation Loc = GetValidSLoc(S);
+      TemplateArgumentListInfo TLI(Loc, Loc);
+      TLI.addArgument(TemplateArgumentLoc(TemplateArgument(T),
+                                          C.getTrivialTypeSourceInfo(T)));
+      // Already converted, as a specialization's arguments are: Sema takes it
+      // as it is.
+      TLI.addArgument(S.getTrivialTemplateArgumentLoc(Arg, T, Loc));
+      QualType TT =
+          clad_compat::CheckTemplateIdType(S, TemplateName(TD), Loc, TLI);
+      CXXScopeSpec CSS;
+      CSS.Extend(C, Std, Loc, Loc);
+      return clad_compat::getElaboratedType(
+          C, clad_compat::ElaboratedTypeKeyword_None, CSS.getScopeRep(), TT);
+    }
+
+    bool GetTemplateTagTypes(Sema& S, const FunctionDecl* FD,
+                             llvm::SmallVectorImpl<QualType>& Tags) {
+      const FunctionTemplateDecl* FTD = FD->getPrimaryTemplate();
+      if (!FTD)
+        return true;
+      bool Complete = true;
+      ASTContext& C = S.getASTContext();
+      llvm::SmallBitVector Deduced;
+      Sema::MarkDeducedTemplateParameters(C, FTD, Deduced);
+      const TemplateArgumentList* Args = FD->getTemplateSpecializationArgs();
+      auto AddTag = [&](const TemplateArgument& Arg) {
+        switch (Arg.getKind()) {
+        case TemplateArgument::Type:
+          Tags.push_back(GetCladTagOfType(S, Arg.getAsType()));
+          break;
+        case TemplateArgument::Integral:
+          Tags.push_back(
+              GetIntegralConstantType(S, Arg, Arg.getIntegralType()));
+          break;
+        case TemplateArgument::NullPtr:
+          Tags.push_back(GetIntegralConstantType(S, Arg, Arg.getNullPtrType()));
+          break;
+        case TemplateArgument::Declaration:
+          Tags.push_back(
+              GetIntegralConstantType(S, Arg, Arg.getParamTypeForDecl()));
+          break;
+        default:
+          Complete = false;
+          break;
+        }
+      };
+      for (unsigned I = 0, E = Args->size(); I != E; ++I) {
+        const TemplateArgument& Arg = Args->get(I);
+        if (Deduced[I] || IsDefaultArgument(S, FTD, I, Args->asArray()))
+          continue;
+        if (Arg.getKind() == TemplateArgument::Pack)
+          for (const TemplateArgument& Elt : Arg.pack_elements())
+            AddTag(Elt);
+        else
+          AddTag(Arg);
+      }
+      if (llvm::is_contained(Tags, QualType()))
+        Complete = false;
+      Tags.erase(std::remove_if(Tags.begin(), Tags.end(),
+                                [](QualType T) { return T.isNull(); }),
+                 Tags.end());
+      return Complete;
+    }
+
+    bool canUsePushforwardInRevMode(const FunctionDecl* FD,
+                                    const CallExpr* CE) {
+      return FD->getNumParams() == 1 && utils::IsRealFunction(FD, CE);
+    }
+
+    QualType GetSignatureReturnType(Sema& S, const FunctionDecl* FD) {
+      QualType T = FD->getReturnType();
+      if (FD->getDeclaredReturnType()->getContainedDeducedType())
+        T = makeTypeReadable(S, T);
+      return T;
+    }
+
+    QualType makeTypeReadable(Sema& S, QualType Ty, const DeclContext* Within) {
+      ASTContext& C = S.getASTContext();
+      // A non-type template argument of enumeration type substituted from a
+      // template's parameter is the expression clang built for it, a cast to
+      // the enumeration's unqualified name: `Mat<double, 2, (Order)1>`, which
+      // reads as nothing outside the enumeration's namespace. The canonical
+      // type names its enumerator, `Mat<double, 2, lib::Order::F>`.
+      class SubstitutedEnumArg
+          : public RecursiveASTVisitor<SubstitutedEnumArg> {
+      public:
+        bool Found = false;
+        bool
+        VisitSubstNonTypeTemplateParmExpr(SubstNonTypeTemplateParmExpr* E) {
+          Found = E->getType()->isEnumeralType();
+          return !Found;
+        }
+      } Finder;
+      Finder.TraverseType(Ty);
+      // An alias declared inside a function other than Within is only seen
+      // in that function's body.
+      class LocalAlias : public RecursiveASTVisitor<LocalAlias> {
+        const DeclContext* m_Within;
+
+      public:
+        explicit LocalAlias(const DeclContext* Within) : m_Within(Within) {}
+        bool Found = false;
+        bool VisitTypedefType(TypedefType* TT) {
+          const DeclContext* DC = TT->getDecl()->getDeclContext();
+          Found =
+              DC->isFunctionOrMethod() && !(m_Within && m_Within->Encloses(DC));
+          return !Found;
+        }
+      } Local(Within);
+      Local.TraverseType(Ty);
+      if (Finder.Found || Local.Found)
+        Ty = Ty.getCanonicalType();
+      QualType retTy = clad_compat::getFullyQualifiedType(C, Ty);
 
       // FIXME: Add a type visitor which can fold stl-specific idioms such as
       // X::value_type, X::size_type.
@@ -1883,10 +3012,20 @@ namespace clad {
       const Expr* E = CE;
       do {
         const auto& parents = C.getParents(*E);
+        // The parent map is built once, the first time it is asked for, so a
+        // call in a body that came into being after that -- one clad
+        // generated, or a template instantiated for a custom derivative --
+        // has no entry. Treat its value as used.
+        if (parents.empty())
+          return false;
         assert(parents.size() == 1 && "One parent stmt is expected.");
         const Stmt* S = parents[0].get<Stmt>();
         // If the parent is a Stmt but not an Expr, then the result is not used.
         if (!S)
+          return false;
+        // A call returned directly is still consumed by the enclosing
+        // function, including its value and adjoint in reverse_forw mode.
+        if (isa<ReturnStmt>(S))
           return false;
         E = dyn_cast<Expr>(S);
         if (!E)
@@ -1894,6 +3033,23 @@ namespace clad {
         // If we're dealing with an implicit expr (e.g. ExprWithCleanups),
         // go up to get more information.
       } while (E->IgnoreImplicit() != E);
+      return false;
+    }
+    bool isCUDABuiltinVariable(const clang::Expr* E,
+                               const clang::ASTContext& Context) {
+      if (const auto* DRE = clang::dyn_cast<clang::DeclRefExpr>(E)) {
+        const clang::ValueDecl* VD = DRE->getDecl();
+        const clang::IdentifierInfo* II = VD->getIdentifier();
+        if (!II)
+          return false;
+        llvm::StringRef Name = II->getName();
+
+        if (Name == "threadIdx" || Name == "blockIdx" || Name == "blockDim" ||
+            Name == "gridDim") {
+          const clang::SourceManager& SM = Context.getSourceManager();
+          return SM.isInSystemHeader(VD->getLocation());
+        }
+      }
       return false;
     }
 
@@ -1914,6 +3070,39 @@ namespace clad {
       return false;
     }
 
+    /// Whether the type \p TL spells out refers to a variable or a parameter
+    /// of a function, as `std::conditional<wide, double, float>::type` does
+    /// to a local `wide`.
+    static bool namesLocalVar(TypeLoc TL) {
+      struct Finder : RecursiveASTVisitor<Finder> {
+        bool Found = false;
+        bool VisitDeclRefExpr(DeclRefExpr* DRE) {
+          if (const auto* VD = dyn_cast<VarDecl>(DRE->getDecl()))
+            Found |= VD->isLocalVarDeclOrParm();
+          return !Found;
+        }
+      } F;
+      F.TraverseTypeLoc(TL);
+      return F.Found;
+    }
+
+    TypedefNameDecl* BuildTypedefNameDecl(ASTContext& C, DeclContext* DC,
+                                          SourceLocation StartLoc,
+                                          SourceLocation IdLoc,
+                                          const TypedefNameDecl* TND) {
+      TypeSourceInfo* TSI = TND->getTypeSourceInfo();
+      // A type written with a local of the original function would refer to it
+      // from the derivative. The type it stands for refers to nothing local.
+      if (TSI && namesLocalVar(TSI->getTypeLoc()))
+        TSI = C.getTrivialTypeSourceInfo(
+            TND->getUnderlyingType().getCanonicalType(), IdLoc);
+      if (isa<TypeAliasDecl>(TND))
+        return TypeAliasDecl::Create(C, DC, StartLoc, IdLoc,
+                                     TND->getIdentifier(), TSI);
+      return TypedefDecl::Create(C, DC, StartLoc, IdLoc, TND->getIdentifier(),
+                                 TSI);
+    }
+
     Expr* BuildEnzymeActivityMarkerRef(Sema& semaRef, llvm::StringRef name) {
       ASTContext& C = semaRef.getASTContext();
       DeclarationName DN = &C.Idents.get(name);
@@ -1927,8 +3116,146 @@ namespace clad {
     }
 
     bool ShouldRecompute(const Expr* E, const ASTContext& C) {
+      // Reading `v[i]` again costs what reading `a[i]` does.
+      if (isPureElementAccess(E->IgnoreParenImpCasts(), C)) {
+        llvm::ArrayRef<const Expr*> Indices;
+        const Expr* Obj =
+            splitMethodCall(cast<CallExpr>(E->IgnoreParenImpCasts()), Indices);
+        auto Recompute = [&C](const Expr* A) { return ShouldRecompute(A, C); };
+        return Recompute(Obj) && llvm::all_of(Indices, Recompute);
+      }
       return !(utils::ContainsFunctionCalls(E) || E->HasSideEffects(C)) ||
              isCUDABuiltInIndex(E);
+    }
+
+    bool namesVar(const Stmt* S,
+                  llvm::function_ref<bool(const VarDecl*)> Match) {
+      class Finder : public RecursiveASTVisitor<Finder> {
+        llvm::function_ref<bool(const VarDecl*)> m_Match;
+
+      public:
+        bool Found = false;
+        explicit Finder(llvm::function_ref<bool(const VarDecl*)> Match)
+            : m_Match(Match) {}
+        [[nodiscard]] bool shouldVisitImplicitCode() const { return true; }
+        bool VisitDeclRefExpr(DeclRefExpr* DRE) {
+          if (const auto* VD = dyn_cast<VarDecl>(DRE->getDecl()))
+            Found = m_Match(VD);
+          return !Found;
+        }
+      } F(Match);
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+      F.TraverseStmt(const_cast<Stmt*>(S));
+      return F.Found;
+    }
+
+    void collectWrittenVars(Stmt* S, std::set<const VarDecl*>& Written) {
+      class WrittenVarCollector
+          : public RecursiveASTVisitor<WrittenVarCollector> {
+        std::set<const VarDecl*>* m_Written;
+
+        void mark(const Expr* E) {
+          // A member is part of the object it is taken of, and so is an
+          // element of a member array: `m.a[0] *= k` writes `m`. One reached
+          // through a pointer is not. An element of an array variable is
+          // left to the extents the loop analyses track for it.
+          while (true) {
+            E = E->IgnoreParenImpCasts();
+            if (const auto* ME = dyn_cast<MemberExpr>(E)) {
+              if (ME->isArrow())
+                return;
+              E = ME->getBase();
+            } else if (const auto* ASE = dyn_cast<ArraySubscriptExpr>(E)) {
+              const Expr* Base = ASE->getBase()->IgnoreParenImpCasts();
+              if (!Base->getType()->isArrayType() || !isa<MemberExpr>(Base))
+                return;
+              E = Base;
+            } else {
+              break;
+            }
+          }
+          if (const auto* DRE = dyn_cast<DeclRefExpr>(E))
+            if (const auto* VD = dyn_cast<VarDecl>(DRE->getDecl()))
+              m_Written->insert(VD);
+        }
+
+        /// Marks the arguments \p Callee may write. A parameter type is what
+        /// says so, and where there is none to consult -- an indirect call --
+        /// every argument counts as written.
+        void markByRefArgs(const FunctionDecl* Callee,
+                           llvm::ArrayRef<Expr*> Args) {
+          for (unsigned i = 0, e = Args.size(); i != e; ++i) {
+            if (Callee) {
+              // Past the last parameter the argument is a variadic one, and
+              // `...` takes its arguments by value, so printf("%d", i) leaves
+              // i alone. Passing it for writing reads as printf("%d", &i),
+              // where the address is what the callee gets and taking it is
+              // already a write.
+              if (i >= Callee->getNumParams())
+                continue;
+              QualType T = Callee->getParamDecl(i)->getType();
+              if (!T->isLValueReferenceType() ||
+                  T.getNonReferenceType().isConstQualified())
+                continue;
+            }
+            mark(Args[i]);
+          }
+        }
+
+      public:
+        explicit WrittenVarCollector(std::set<const VarDecl*>& Written)
+            : m_Written(&Written) {}
+
+        bool VisitBinaryOperator(BinaryOperator* BO) {
+          if (BO->isAssignmentOp())
+            mark(BO->getLHS());
+          return true;
+        }
+
+        bool VisitUnaryOperator(UnaryOperator* UO) {
+          // A taken address is a write that can happen anywhere later.
+          if (UO->isIncrementDecrementOp() || UO->getOpcode() == UO_AddrOf)
+            mark(UO->getSubExpr());
+          return true;
+        }
+
+        bool VisitCallExpr(CallExpr* CE) {
+          const FunctionDecl* FD = CE->getDirectCallee();
+          // An overloaded operator passes its object as argument zero, so the
+          // arguments sit one ahead of the parameters when it is a member.
+          unsigned Offset = isa<CXXOperatorCallExpr>(CE) &&
+                            isa_and_nonnull<CXXMethodDecl>(FD);
+          llvm::ArrayRef<Expr*> Args(CE->getArgs(), CE->getNumArgs());
+          markByRefArgs(FD, Args.drop_front(Offset));
+          // A method that is not const may write the object it is called on.
+          const auto* MD = dyn_cast_or_null<CXXMethodDecl>(FD);
+          if (MD && MD->isInstance() && !MD->isConst()) {
+            if (const auto* MCE = dyn_cast<CXXMemberCallExpr>(CE))
+              mark(MCE->getImplicitObjectArgument());
+            else if (Offset)
+              mark(Args.front());
+          }
+          return true;
+        }
+
+        bool VisitCXXConstructExpr(CXXConstructExpr* CE) {
+          markByRefArgs(CE->getConstructor(),
+                        llvm::ArrayRef<Expr*>(CE->getArgs(), CE->getNumArgs()));
+          return true;
+        }
+
+        /// `int& r = i;` lets every later write to `r` write `i`, which no
+        /// visit above sees under `i`'s name.
+        bool VisitVarDecl(VarDecl* VD) {
+          QualType T = VD->getType();
+          if (VD->getInit() && T->isReferenceType() &&
+              !T.getNonReferenceType().isConstQualified())
+            mark(VD->getInit());
+          return true;
+        }
+      };
+      WrittenVarCollector Collector(Written);
+      Collector.TraverseStmt(S);
     }
   } // namespace utils
 } // namespace clad

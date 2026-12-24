@@ -4,11 +4,16 @@ endif()
 
 set(CLAD_PLUGIN_SRC
   ClangPlugin.cpp
+  GeneratedSourceFile.cpp
   ClangBackendPlugin.cpp
   RequiredSymbols.cpp
 )
 
 llvm_add_library(cladPlugin STATIC ${CLAD_PLUGIN_SRC})
+# ClangPlugin.cpp reaches into lib/Differentiator for Diagnostics.h, which
+# expands a table rendered beside it in the build directory.
+target_include_directories(cladPlugin PRIVATE ${CLAD_GEN_LIB})
+add_dependencies(cladPlugin clad-tables)
 
 if (CLAD_BUILD_STATIC_ONLY)
   target_compile_definitions(cladPlugin PRIVATE CLAD_BUILD_STATIC_ONLY)
@@ -61,8 +66,20 @@ if (NOT CLAD_BUILD_STATIC_ONLY)
 
 
   add_llvm_library(clad MODULE ${CLAD_PLUGIN_SRC} DISABLE_LLVM_LINK_LLVM_DYLIB PLUGIN_TOOL clang)
+  # ClangPlugin.cpp reaches into lib/Differentiator for Diagnostics.h, which
+  # expands a table rendered beside it in the build directory.
+  target_include_directories(clad PRIVATE ${CLAD_GEN_LIB})
+  add_dependencies(clad clad-tables)
 
   target_link_libraries(clad PRIVATE ${link_libs})
+
+  # What compiling with clad takes (UseClad.cmake): the plugin, by a path
+  # since OBJECT_DEPENDS takes no $<TARGET_FILE:...>, and the headers with
+  # the tables rendered beside them.
+  set_target_properties(clad PROPERTIES
+    CLAD_PLUGIN "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/clad${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    CLAD_INCLUDE_DIRS "${CLAD_SOURCE_DIR}/include;${CLAD_BINARY_DIR}/include")
+  add_library(Clad::clad ALIAS clad)
 
   # Add Enzyme as a backend.
   if (CLAD_ENABLE_ENZYME_BACKEND)
@@ -84,7 +101,7 @@ if (NOT CLAD_BUILD_STATIC_ONLY)
       set(ENZYME_BYPRODUCTS ${_enzyme_static_archive_name})
     endif()
 
-    set(EXTRA_CMAKE_ARGS "-DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}
+    set(EXTRA_CMAKE_ARGS "-DCMAKE_INSTALL_PREFIX=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/..
                        -DLLVM_DIR=${LLVM_DIR}
                        -DENZYME_CLANG=OFF
                        -DENZYME_STATIC_LIB=On
@@ -92,7 +109,7 @@ if (NOT CLAD_BUILD_STATIC_ONLY)
     clad_externalProject_add(
       Enzyme
       GIT_REPOSITORY https://github.com/EnzymeAD/Enzyme
-      GIT_TAG v0.0.224
+      GIT_TAG v0.0.290
       UPDATE_COMMAND ""
       # The tag is pinned, so there is nothing to update, and leaving the step
       # connected costs a great deal: an empty UPDATE_COMMAND never creates
@@ -125,14 +142,14 @@ if (NOT CLAD_BUILD_STATIC_ONLY)
     ExternalProject_Add_Step(Enzyme clad-patch
       COMMAND ${CMAKE_COMMAND} -E rm -rf <SOURCE_DIR>/enzyme/benchmarks
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
-              ${CMAKE_SOURCE_DIR}/patches/enzyme.patch <SOURCE_DIR>
+              ${CLAD_SOURCE_DIR}/patches/enzyme.patch <SOURCE_DIR>
       # Reset first, so re-running the step is safe and editing the patch is
       # all it takes to change what gets built.
       COMMAND git -C <SOURCE_DIR> checkout -- enzyme
       COMMAND git -C <SOURCE_DIR> apply enzyme.patch
       DEPENDEES download
       DEPENDERS configure
-      DEPENDS ${CMAKE_SOURCE_DIR}/patches/enzyme.patch
+      DEPENDS ${CLAD_SOURCE_DIR}/patches/enzyme.patch
       COMMENT "Applying clad's patch to Enzyme"
       LOG 1)
 

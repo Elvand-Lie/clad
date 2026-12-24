@@ -27,7 +27,7 @@ public:
 	  return;
   }
 
-  // CHECK: void mem_fn_with_void_return_pushforward(SimpleFunctions *_d_this) {
+  // CHECK: inline void mem_fn_with_void_return_pushforward(SimpleFunctions *self, SimpleFunctions *_d_this) {
   // CHECK-NEXT:}
 
   double mem_fn_with_void_function_call(double i, double j) {
@@ -40,7 +40,7 @@ public:
   // CHECK-NEXT:     double _d_j = 0; 
   // CHECK-NEXT:     SimpleFunctions _d_this_obj;
   // CHECK-NEXT:     SimpleFunctions *_d_this = &_d_this_obj; 
-  // CHECK-NEXT:     this->mem_fn_with_void_return_pushforward(_d_this);  
+  // CHECK-NEXT:     mem_fn_with_void_return_pushforward(this, _d_this);
   // CHECK-NEXT:     return _d_i * j + i * _d_j;  
   // CHECK-NEXT:}
 
@@ -797,21 +797,21 @@ double multiplySimpleFunctionByValue(SimpleFunctions v, double value) {
 }
 
   // CHECK:   double addValueToSimpleFunction_darg1(SimpleFunctions v, double value) {
-  // CHECK-NEXT:       SimpleFunctions _d_v;
+  // CHECK-NEXT:       SimpleFunctions _d_v = clad::zero_like(v);
   // CHECK-NEXT:       double _d_value = 1;
   // CHECK-NEXT:       clad::ValueAndPushforward<SimpleFunctions, SimpleFunctions> _t0 = clad::custom_derivatives::class_functions::operator_plus_equal_pushforward(&v, value, &_d_v, _d_value);
   // CHECK-NEXT:       return _d_v.x;
   // CHECK-NEXT:   }
 
   // CHECK:   double subtractValueFromSimpleFunction_darg1(SimpleFunctions v, double value) {
-  // CHECK-NEXT:       SimpleFunctions _d_v;
+  // CHECK-NEXT:       SimpleFunctions _d_v = clad::zero_like(v);
   // CHECK-NEXT:       double _d_value = 1;
   // CHECK-NEXT:       clad::ValueAndPushforward<SimpleFunctions &, SimpleFunctions &> _t0 = clad::custom_derivatives::class_functions::operator_minus_equal_pushforward(&v, value, &_d_v, _d_value);
   // CHECK-NEXT:       return _d_v.x;
   // CHECK-NEXT:   }
 
   // CHECK:   double multiplySimpleFunctionByValue_darg1(SimpleFunctions v, double value) {
-  // CHECK-NEXT:       SimpleFunctions _d_v;
+  // CHECK-NEXT:       SimpleFunctions _d_v = clad::zero_like(v);
   // CHECK-NEXT:       double _d_value = 1;
   // CHECK-NEXT:       clad::ValueAndPushforward<SimpleFunctions &, SimpleFunctions &> _t0 = clad::custom_derivatives::class_functions::operator_star_equal_pushforward(&v, value, &_d_v, _d_value);
   // CHECK-NEXT:       return _d_v.x;

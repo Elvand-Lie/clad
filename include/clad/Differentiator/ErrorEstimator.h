@@ -23,6 +23,7 @@ class CompoundStmt;
 namespace clad {
 /// The estimation handler which interfaces with Clad's reverse mode visitors
 /// to fetch derivatives.
+/// \ingroup visitors
 class ErrorEstimationHandler : public ExternalRMVSource {
   // FIXME: Find a good way to modularize using declarations that are used in
   // multiple header files. 
@@ -46,8 +47,6 @@ class ErrorEstimationHandler : public ExternalRMVSource {
   // Return an expression of the following kind:
   // std::abs(dfdx * delta_x * Em)
   clang::Expr* AssignError(StmtDiff refExpr, const std::string& name);
-  /// A set of assignments resulting for declaration statments.
-  Stmts m_ForwardReplStmts;
   /// A vector to keep track of error statements for delayed emission.
   Stmts m_ReverseErrorStmts;
   /// The index expression for emitting final errors for input param errors.
@@ -88,22 +87,20 @@ public:
   /// emitted at later points into specific blocks.
   ///
   /// \param[in] d The direction of the block in which to emit the
-  /// statements.
-  void EmitErrorEstimationStmts(direction d = direction::forward);
+  /// statements. Only the reverse sweep has any.
+  void EmitErrorEstimationStmts(direction d);
 
   /// We should save the return value if it is an arithmetic expression,
   /// since we also need to take into account the error in that expression.
   ///
   /// \param[in] retExpr The return expression.
-  /// \param[in] retDeclRefExpr The temporary value in which the return
-  /// expression is stored.
   void SaveReturnExpr(clang::Expr* retExpr);
 
   /// Emit the error for parameters of nested functions.
   ///
   /// \param[in] fnDecl The function declaration of the nested function.
   /// \param[in] CallArgs The orignal call arguments of the function call.
-  /// \param[in] ArgResultDecls The differentiated call arguments.
+  /// \param[in] ArgResult The differentiated call arguments.
   /// \param[in] numArgs The number of call args.
   void
   EmitNestedFunctionParamError(clang::FunctionDecl* fnDecl,
@@ -127,8 +124,8 @@ public:
 
   /// An abstraction of the error estimation model's AssignError.
   ///
-  /// \param[in] val The variable to get the error for.
-  /// \param[in] valDiff The derivative of the variable 'var'
+  /// \param[in] var The variable to get the error for.
+  /// \param[in] varDiff The derivative of the variable `var`.
   /// \param[in] varName Name of the variable to get the error for.
   ///
   /// \returns The error in the variable 'var'.
@@ -148,29 +145,22 @@ public:
   /// This function emits the error in unary operations.
   ///
   /// \param[in] var The variable to emit the error for.
-  /// \param[in] isInsideLoop A flag to keep track of if we are inside a
-  /// loop.
-  void EmitUnaryOpErrorStmts(StmtDiff var, bool isInsideLoop);
+  void EmitUnaryOpErrorStmts(StmtDiff var);
 
   /// This function emits the error in a binary operation.
   ///
   /// \param[in] LExpr The LHS of the operation.
   /// \param[in] oldValue The derivative of the target function with respect
   /// to the LHS.
-  /// \param[in] deltaVar The delta value of the LHS.
-  /// \param[in] isInsideLoop A flag to keep track of if we are inside a
-  /// loop.
   void EmitBinaryOpErrorStmts(clang::Expr* LExpr, clang::Expr* oldValue);
 
   /// This function emits the error in declaration statements.
   ///
   /// \param[in] VDDiff The variable declaration to calculate the error in.
-  /// \param[in] isInsideLoop A flag to keep track of if we are inside a
-  /// loop.
-  void EmitDeclErrorStmts(DeclDiff<clang::VarDecl> VDDiff, bool isInsideLoop);
+  void EmitDeclErrorStmts(DeclDiff<clang::VarDecl> VDDiff);
 
   /// This function returns the size expression for a given variable
-  /// (`var.size()` for clad::array/clad::array_ref
+  /// (`var.size()` for %clad::array/%clad::array_ref
   /// or `var_size` for array/pointer types)
   clang::Expr* getSizeExpr(const clang::VarDecl* VD);
 
@@ -185,10 +175,8 @@ public:
   void
   ActAfterProcessingArraySubscriptExpr(const clang::Expr* revArrSub) override;
   void ActBeforeDifferentiatingSingleStmtBranchInVisitIfStmt() override;
-  void ActBeforeFinalizingVisitBranchSingleStmtInIfVisitStmt() override;
   void ActBeforeDifferentiatingLoopInitStmt() override;
   void ActBeforeDifferentiatingSingleStmtLoopBody() override;
-  void ActAfterProcessingSingleStmtBodyInVisitForLoop() override;
   void ActBeforeFinalizingVisitReturnStmt(StmtDiff& retExprDiff) override;
   void ActBeforeFinalizingPostIncDecOp(StmtDiff& diff) override;
   void ActBeforeFinalizingVisitCallExpr(
