@@ -1739,6 +1739,10 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     // Differentiate the increment expression of the for loop
     StmtDiff incDiff;
     if (const Expr* inc = FS->getInc()) {
+      // The increment steps the index between storing a value and reading it
+      // back, so a slot at the index would not be found again: what it stores
+      // goes on a tape.
+      llvm::SaveAndRestore<VarDecl*> NoSlots(Loop.Index, nullptr);
       // incExprDiff.getExpr() is the reconstructed expression,
       // incDiff.getStmt() a block with all the intermediate statements used to
       // reconstruct it on the forward pass, incDiff.getStmt_dx() is the reverse
@@ -3353,6 +3357,15 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
             auto* capVD = cast<VarDecl>(Capture.getCapturedVar());
             auto [val, adjoint] = getCaptureValueAndAdjoint(
                 calledLambda, capVD, Capture.getCaptureKind() == LCK_ByCopy);
+            // A capture that does not vary has nothing to receive; the
+            // derivative of the lambda still takes somewhere to put it.
+            if (!adjoint) {
+              QualType Ty = utils::getNonConstType(
+                  capVD->getType().getNonReferenceType(), m_Sema);
+              VarDecl* Dummy = BuildGlobalVarDecl(Ty, "_r", getZeroInit(Ty));
+              AddToGlobalBlock(BuildDeclStmt(Dummy));
+              adjoint = BuildDeclRef(Dummy);
+            }
             pullbackCallArgs.push_back(val);
             pullbackCallArgs.push_back(BuildOp(UO_AddrOf, adjoint));
           }
